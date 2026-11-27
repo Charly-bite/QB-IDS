@@ -218,4 +218,53 @@ describe('db', () => {
       expect(mockQuery).not.toHaveBeenCalled();
     });
   });
+
+  describe('alert helpers', () => {
+    it('creates an alert and skips duplicates within 10 minutes', async () => {
+      const mockQuery = vi.fn()
+        .mockResolvedValueOnce({ recordset: [{ id: 9 }] }) // duplicate hit
+        .mockResolvedValueOnce({ recordset: [] }) // no duplicate
+        .mockResolvedValueOnce({ recordset: [{ id: 42 }] }) // inserted id
+        .mockResolvedValueOnce({ recordset: [] }) // no duplicate
+        .mockResolvedValueOnce({ recordset: [] }); // empty insert fallback
+      const mockPool = {
+        connected: true,
+        request: vi.fn(() => ({ input: vi.fn().mockReturnThis(), query: mockQuery })),
+      };
+      mockSql.connect.mockResolvedValue(mockPool as unknown as sql.ConnectionPool);
+
+      const { createAlert } = await import('../db');
+      const alert = { alert_type: 'new_device', severity: 'critical', ip: '192.168.2.50', device_name: 'rogue', message: 'msg', details: '{}' };
+      expect(await createAlert(alert)).toBeNull();
+      expect(await createAlert(alert)).toBe(42);
+      expect(await createAlert(alert)).toBeNull();
+    });
+
+    it('reads active alerts, alert history, count, and acknowledges alerts', async () => {
+      const mockQuery = vi.fn()
+        .mockResolvedValueOnce({ recordset: [{ id: 1 }] })
+        .mockResolvedValueOnce({ recordset: [{ id: 1 }, { id: 2 }] })
+        .mockResolvedValueOnce({ rowsAffected: [1] })
+        .mockResolvedValueOnce({ rowsAffected: [0] })
+        .mockResolvedValueOnce({ rowsAffected: [3] })
+        .mockResolvedValueOnce({ rowsAffected: [] })
+        .mockResolvedValueOnce({ recordset: [{ count: 5 }] })
+        .mockResolvedValueOnce({ recordset: [] });
+      const mockPool = {
+        connected: true,
+        request: vi.fn(() => ({ input: vi.fn().mockReturnThis(), query: mockQuery })),
+      };
+      mockSql.connect.mockResolvedValue(mockPool as unknown as sql.ConnectionPool);
+
+      const { getActiveAlerts, getAlertHistory, acknowledgeAlert, acknowledgeAllAlerts, getActiveAlertCount } = await import('../db');
+      expect(await getActiveAlerts()).toEqual([{ id: 1 }]);
+      expect(await getAlertHistory()).toHaveLength(2);
+      expect(await acknowledgeAlert(1, 'secops')).toBe(true);
+      expect(await acknowledgeAlert(99)).toBe(false);
+      expect(await acknowledgeAllAlerts('secops')).toBe(3);
+      expect(await acknowledgeAllAlerts()).toBe(0);
+      expect(await getActiveAlertCount()).toBe(5);
+      expect(await getActiveAlertCount()).toBe(0);
+    });
+  });
 });

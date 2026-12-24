@@ -12,6 +12,36 @@ export interface HTTPProbeResult {
   protocol: 'http' | 'https' | null;
 }
 
+const MAX_HTTP_BODY_BYTES = 64 * 1024;
+
+async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
+  const bodyStream = (response as { body?: ReadableStream<Uint8Array> | null }).body;
+  if (bodyStream && typeof bodyStream.getReader === 'function') {
+    const reader = bodyStream.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (total < maxBytes) {
+        const { done, value } = await reader.read();
+        if (done || !value) break;
+        const remaining = maxBytes - total;
+        const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+        chunks.push(slice);
+        total += slice.byteLength;
+        if (value.byteLength >= remaining) {
+          await reader.cancel().catch(() => {});
+          break;
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength))).toString('utf-8');
+  }
+  const text = await response.text();
+  return text.slice(0, maxBytes);
+}
+
 /**
  * Probe a single host for HTTP/HTTPS info.
  * Tries HTTPS first (port 443), falls back to HTTP (port 80).
@@ -38,10 +68,9 @@ export async function probeHTTP(
   if (hasHTTP) urls.push(`http://${ip}${openPorts.includes(8080) ? ':8080' : ''}`);
 
   for (const url of urls) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 4000);
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 4000);
-
       const response = await fetch(url, {
         signal: controller.signal,
         redirect: 'manual',
@@ -51,8 +80,6 @@ export async function probeHTTP(
         },
         ...(url.startsWith('https') ? { dispatcher: undefined } : {}),
       });
-
-      clearTimeout(timeoutId);
 
       result.statusCode = response.status;
       result.protocol = url.startsWith('https') ? 'https' : 'http';
@@ -65,9 +92,9 @@ export async function probeHTTP(
         result.redirectUrl = response.headers.get('location') || null;
       }
 
-      // Try to extract page title from HTML
+      // Extract bounded page title under active abort timeout
       try {
-        const body = await response.text();
+        const body = await readBoundedText(response, MAX_HTTP_BODY_BYTES);
         const titleMatch = body.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
         if (titleMatch && titleMatch[1]) {
           result.httpTitle = titleMatch[1]
@@ -86,6 +113,8 @@ export async function probeHTTP(
     } catch {
       // Connection refused, timeout, SSL error — try next
       continue;
+    } finally {
+      clearTimeout(timeoutId);
     }
   }
 

@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import mysql from 'mysql2/promise';
+import { isValidSafeDeviceKey, isValidSubnetPrefix } from '@/lib/network-validation';
 
 export const dynamic = 'force-dynamic';
 
@@ -25,7 +26,7 @@ function getEnv(key: string, fallback: string): string {
 function getDbConfig() {
   return {
     host: getEnv('LIBRENMS_DB_HOST', 'librenms_db'),
-    port: parseInt(getEnv('LIBRENMS_DB_PORT', '3306')),
+    port: parseInt(getEnv('LIBRENMS_DB_PORT', '3306'), 10),
     user: getEnv('LIBRENMS_DB_USER', 'librenms'),
     password: getEnv('LIBRENMS_DB_PASSWORD', ''),
     database: getEnv('LIBRENMS_DB_NAME', 'librenms'),
@@ -125,28 +126,65 @@ export async function GET(request: Request) {
   const subnet = searchParams.get('subnet') || '192.168.2';
   const sourceFilter = searchParams.get('source') || '';
 
+  if (!isValidSubnetPrefix(subnet)) {
+    return NextResponse.json(
+      { error: 'Invalid subnet prefix. Expected 3 IPv4 octets, e.g. 192.168.2' },
+      { status: 400 }
+    );
+  }
+  if (sourceFilter && !isValidSafeDeviceKey(sourceFilter)) {
+    return NextResponse.json(
+      { error: 'Invalid source filter' },
+      { status: 400 }
+    );
+  }
+
+  const dbConfig = getDbConfig();
+  if (!dbConfig.password) {
+    return NextResponse.json(
+      { error: 'LibreNMS DB password is not configured' },
+      { status: 503 }
+    );
+  }
+
   let connection;
   try {
-    connection = await mysql.createConnection(getDbConfig());
+    connection = await mysql.createConnection(dbConfig);
   } catch (connErr) {
-    // If we can't connect directly (e.g. running on host, DB only reachable from Docker),
-    // proxy the request to the Docker panel_control container on port 3000
-    try {
-      const proxyUrl = `http://localhost:3000/api/arp-table?subnet=${encodeURIComponent(subnet)}${sourceFilter ? `&source=${encodeURIComponent(sourceFilter)}` : ''}`;
-      const proxyRes = await fetch(proxyUrl, { signal: AbortSignal.timeout(15000) });
-      const proxyData = await proxyRes.json();
-      return NextResponse.json({ ...proxyData, source: proxyData.source + ' (proxied via Docker)' });
-    } catch {
-      return NextResponse.json(
-        { error: `Cannot reach LibreNMS DB: ${connErr instanceof Error ? connErr.message : String(connErr)}` },
-        { status: 500 }
-      );
+    console.error('[ARP Table] Direct DB connection error:', connErr);
+    // Optional explicit proxy fallback only when ARP_PROXY_URL is configured and request is not already proxied
+    const proxyBase = process.env.ARP_PROXY_URL;
+    if (proxyBase && request.headers.get('x-arp-proxied') !== '1') {
+      try {
+        const proxyUrl = new URL('/api/arp-table', proxyBase);
+        proxyUrl.searchParams.set('subnet', subnet);
+        if (sourceFilter) proxyUrl.searchParams.set('source', sourceFilter);
+        const proxyRes = await fetch(proxyUrl.toString(), {
+          headers: { 'x-arp-proxied': '1' },
+          redirect: 'error',
+          signal: AbortSignal.timeout(10000),
+        });
+        if (!proxyRes.ok) {
+          return NextResponse.json({ error: 'Upstream ARP proxy failed' }, { status: 502 });
+        }
+        const proxyData = await proxyRes.json();
+        return NextResponse.json({ ...proxyData, source: `${String(proxyData.source || 'LibreNMS')} (proxied)` });
+      } catch {
+        return NextResponse.json(
+          { error: 'Cannot reach LibreNMS DB' },
+          { status: 502 }
+        );
+      }
     }
+    return NextResponse.json(
+      { error: 'Cannot reach LibreNMS DB' },
+      { status: 503 }
+    );
   }
 
   try {
 
-    // Query unique IP→MAC mappings, prioritizing gateway-seen entries
+    // Query unique IP→MAC mappings, prioritizing gateway-seen entries; subnet already validated as 3 numeric octets
     let sql = `
       SELECT m.ipv4_address as ip, m.mac_address as mac, d.hostname as seen_by
       FROM ipv4_mac m
@@ -201,7 +239,7 @@ export async function GET(request: Request) {
   } catch (err) {
     console.error('ARP table error:', err);
     return NextResponse.json(
-      { error: `Failed to query ARP table: ${err instanceof Error ? err.message : String(err)}` },
+      { error: 'Failed to query ARP table' },
       { status: 500 }
     );
   } finally {

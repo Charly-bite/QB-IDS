@@ -19,6 +19,14 @@ import {
 } from '@/lib/librenms-api';
 import { getAllDevices } from '@/lib/db';
 import { maybeSyncLibreNMS } from '@/lib/librenms-sync';
+import {
+  isValidIPv4,
+  isValidIdentifier,
+  isValidPositiveIntId,
+  isValidSafeDeviceKey,
+} from '@/lib/network-validation';
+
+const GRAPH_RANGE_REGEX = /^-?[a-zA-Z0-9_]{1,24}$/;
 
 // Cache devices list for 60s to avoid hammering the API
 let devicesCache: { devices: LibreNMSDevice[]; timestamp: number } | null = null;
@@ -77,14 +85,15 @@ export async function GET(request: Request) {
       }
 
       case 'device': {
-        if (!deviceId) {
-          return NextResponse.json({ error: 'Missing id parameter' }, { status: 400 });
+        if (!deviceId || !isValidSafeDeviceKey(deviceId)) {
+          return NextResponse.json({ error: 'Invalid or missing id parameter' }, { status: 400 });
         }
+        const numericId = isValidPositiveIntId(deviceId) ? Number(deviceId) : null;
         const [deviceRes, portsRes, availRes, healthRes] = await Promise.all([
           getDevice(deviceId),
-          getDevicePorts(Number(deviceId)),
-          getDeviceAvailability(Number(deviceId)),
-          getDeviceHealthCategories(Number(deviceId)),
+          numericId !== null ? getDevicePorts(numericId) : Promise.resolve({ data: null, error: 'Numeric device ID required' }),
+          numericId !== null ? getDeviceAvailability(numericId) : Promise.resolve({ data: null, error: 'Numeric device ID required' }),
+          numericId !== null ? getDeviceHealthCategories(numericId) : Promise.resolve({ data: null, error: 'Numeric device ID required' }),
         ]);
         return NextResponse.json({
           device: deviceRes.data,
@@ -104,8 +113,8 @@ export async function GET(request: Request) {
       // with LibreNMS's device IDs
       case 'device-by-ip': {
         const ip = searchParams.get('ip');
-        if (!ip) {
-          return NextResponse.json({ error: 'Missing ip parameter' }, { status: 400 });
+        if (!ip || (!isValidIPv4(ip) && !isValidSafeDeviceKey(ip))) {
+          return NextResponse.json({ error: 'Invalid or missing ip parameter' }, { status: 400 });
         }
         const devices = await getCachedDevices();
         const found = devices.find(d => d.hostname === ip || d.ip === ip);
@@ -129,40 +138,57 @@ export async function GET(request: Request) {
 
       // Proxy a graph image from LibreNMS (keeps API token server-side)
       case 'graph': {
-        if (!deviceId) {
-          return NextResponse.json({ error: 'Missing id parameter' }, { status: 400 });
+        if (!deviceId || !isValidPositiveIntId(deviceId)) {
+          return NextResponse.json({ error: 'Invalid or missing numeric id parameter' }, { status: 400 });
         }
         const graphType = searchParams.get('type') || 'device_processor';
+        if (!isValidIdentifier(graphType)) {
+          return NextResponse.json({ error: 'Invalid graph type' }, { status: 400 });
+        }
         const from = searchParams.get('from') || '-1d';
-        const width = Number(searchParams.get('width') || 500);
-        const height = Number(searchParams.get('height') || 150);
+        if (!GRAPH_RANGE_REGEX.test(from)) {
+          return NextResponse.json({ error: 'Invalid from range' }, { status: 400 });
+        }
+        const rawWidth = Number(searchParams.get('width') || 500);
+        const rawHeight = Number(searchParams.get('height') || 150);
+        const width = Number.isFinite(rawWidth) ? Math.max(50, Math.min(2000, Math.trunc(rawWidth))) : 500;
+        const height = Number.isFinite(rawHeight) ? Math.max(50, Math.min(1000, Math.trunc(rawHeight))) : 150;
 
         const result = await getDeviceGraphImage(Number(deviceId), graphType, from, width, height);
         if (result.error || !result.data) {
           return NextResponse.json({ error: result.error || 'No data' }, { status: 502 });
         }
 
+        const rawMediaType = (result.contentType || '').split(';', 1)[0].trim().toLowerCase();
+        const safeContentType = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(rawMediaType)
+          ? rawMediaType
+          : 'image/png';
+
         return new NextResponse(new Uint8Array(result.data), {
           headers: {
-            'Content-Type': result.contentType,
-            'Cache-Control': 'public, max-age=60',
+            'Content-Type': safeContentType,
+            'X-Content-Type-Options': 'nosniff',
+            'Cache-Control': 'private, max-age=60',
           },
         });
       }
 
       case 'health': {
-        if (!deviceId) {
-          return NextResponse.json({ error: 'Missing id parameter' }, { status: 400 });
+        if (!deviceId || !isValidPositiveIntId(deviceId)) {
+          return NextResponse.json({ error: 'Invalid or missing numeric id parameter' }, { status: 400 });
         }
         const sensorType = searchParams.get('sensor') || undefined;
+        if (sensorType !== undefined && !isValidIdentifier(sensorType)) {
+          return NextResponse.json({ error: 'Invalid sensor parameter' }, { status: 400 });
+        }
         const result = await getDeviceHealth(Number(deviceId), sensorType);
         return NextResponse.json(result.data || { error: result.error });
       }
 
       // Aggregated device metrics — CPU, memory, disk, ports, availability
       case 'device-metrics': {
-        if (!deviceId) {
-          return NextResponse.json({ error: 'Missing id parameter' }, { status: 400 });
+        if (!deviceId || !isValidPositiveIntId(deviceId)) {
+          return NextResponse.json({ error: 'Invalid or missing numeric id parameter' }, { status: 400 });
         }
         const metrics = await getDeviceMetrics(Number(deviceId));
         return NextResponse.json(metrics);
@@ -184,7 +210,8 @@ export async function GET(request: Request) {
         try {
           pcDevices = (await getAllDevices()) as typeof pcDevices;
         } catch (e) {
-          dbError = String(e);
+          console.error('[LibreNMS API] Panel Control DB lookup failed:', e);
+          dbError = 'Panel Control DB unavailable';
         }
 
         // Build a lookup map of Panel Control devices by IP
@@ -236,7 +263,8 @@ export async function GET(request: Request) {
 
       // Top disk usage across all devices — powers "TOP - USO DE DISCO DURO" widget
       case 'top-storage': {
-        const limit = Number(searchParams.get('limit') || 20);
+        const rawLimit = Number(searchParams.get('limit') || 20);
+        const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.trunc(rawLimit))) : 20;
         const result = await getAllDevicesStorage(limit);
         return NextResponse.json(result);
       }
@@ -288,7 +316,7 @@ export async function GET(request: Request) {
   } catch (err) {
     console.error('[LibreNMS API] Error:', err);
     return NextResponse.json(
-      { error: 'Internal server error', detail: String(err) },
+      { error: 'Internal server error' },
       { status: 500 }
     );
   }
@@ -303,7 +331,7 @@ export async function DELETE(request: Request) {
   const { searchParams } = new URL(request.url);
   const deviceId = searchParams.get('id');
 
-  if (!deviceId || isNaN(Number(deviceId))) {
+  if (!deviceId || !isValidPositiveIntId(deviceId)) {
     return NextResponse.json(
       { error: 'Missing or invalid device ID' },
       { status: 400 }
@@ -322,7 +350,7 @@ export async function DELETE(request: Request) {
   } catch (err) {
     console.error('[LibreNMS API] DELETE error:', err);
     return NextResponse.json(
-      { error: 'Failed to delete device', detail: String(err) },
+      { error: 'Failed to delete device' },
       { status: 500 }
     );
   }

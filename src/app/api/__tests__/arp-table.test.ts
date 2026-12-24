@@ -12,14 +12,19 @@ vi.mock('mysql2/promise', () => ({
 import { GET } from '../arp-table/route';
 
 describe('/api/arp-table', () => {
+  const originalEnv = { ...process.env };
   const mockFetch = vi.fn();
 
   beforeEach(() => {
     vi.clearAllMocks();
+    process.env = { ...originalEnv };
+    process.env.LIBRENMS_DB_PASSWORD = 'placeholder-librenms-db-password';
+    delete process.env.ARP_PROXY_URL;
     vi.stubGlobal('fetch', mockFetch);
   });
 
   afterEach(() => {
+    process.env = { ...originalEnv };
     vi.unstubAllGlobals();
   });
 
@@ -51,31 +56,45 @@ describe('/api/arp-table', () => {
     expect(end).toHaveBeenCalledTimes(1);
   });
 
-  it('falls back to Docker proxy when DB connection fails, and returns 500 when proxy also fails', async () => {
+  it('uses explicit ARP_PROXY_URL only once on DB failure and blocks proxy recursion', async () => {
+    createConnectionMock.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+    const noProxy = await GET(new Request('http://localhost/api/arp-table?source=gw'));
+    expect(noProxy.status).toBe(503);
+
+    process.env.ARP_PROXY_URL = 'http://192.168.2.134:3000';
     createConnectionMock.mockRejectedValueOnce(new Error('ECONNREFUSED'));
     mockFetch.mockResolvedValueOnce({
+      ok: true,
       json: vi.fn().mockResolvedValue({ count: 1, source: 'LibreNMS', entries: [] }),
     });
 
     const proxied = await GET(new Request('http://localhost/api/arp-table?source=gw'));
     expect(proxied.status).toBe(200);
-    expect((await proxied.json()).source).toContain('proxied via Docker');
+    expect((await proxied.json()).source).toContain('(proxied)');
+
+    // Loop header blocks recursive proxy fallback
+    createConnectionMock.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+    const loopRes = await GET(new Request('http://localhost/api/arp-table?source=gw', {
+      headers: { 'x-arp-proxied': '1' },
+    }));
+    expect(loopRes.status).toBe(503);
 
     createConnectionMock.mockRejectedValueOnce('no db');
     mockFetch.mockRejectedValueOnce(new Error('proxy down'));
     const failed = await GET(new Request('http://localhost/api/arp-table'));
-    expect(failed.status).toBe(500);
+    expect(failed.status).toBe(502);
     expect((await failed.json()).error).toContain('Cannot reach LibreNMS DB');
   });
 
-  it('returns 500 and closes connection when SQL query throws', async () => {
+  it('returns 500 without leaking raw SQL details and closes connection when query throws', async () => {
     const end = vi.fn().mockResolvedValue(undefined);
     const execute = vi.fn().mockRejectedValueOnce(new Error('table missing'));
     createConnectionMock.mockResolvedValueOnce({ execute, end });
 
     const res = await GET(new Request('http://localhost/api/arp-table'));
     expect(res.status).toBe(500);
-    expect((await res.json()).error).toContain('table missing');
+    const errBody = await res.json();
+    expect(errBody.error).toBe('Failed to query ARP table');
     expect(end).toHaveBeenCalledTimes(1);
 
     const end2 = vi.fn().mockResolvedValue(undefined);

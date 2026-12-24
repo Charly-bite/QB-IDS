@@ -12,24 +12,186 @@ Endpoints:
   GET  /discover/:subnet — Subnet discovery sweep
 """
 
+import os
+import re
+import copy
+import hmac
 import json
 import uuid
 import threading
 import time
 import subprocess
 import ipaddress
+from urllib.parse import urlsplit
 from datetime import datetime
 from flask import Flask, request, jsonify
 import nmap
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
 
-# In-memory scan results store (keyed by scan_id)
+# In-memory scan results store (keyed by scan_id), protected by scans_lock
 scans: dict = {}
+scans_lock = threading.Lock()
 MAX_STORED_SCANS = 50
 
-# Track cancellation requests
+# Track cancellation requests (protected by scans_lock)
 cancel_flags: dict = {}
+
+NMAP_API_KEY = os.environ.get("NMAP_API_KEY", "").strip()
+MIN_NMAP_API_KEY_LENGTH = 16
+MAX_AUTH_FAILURES = 10
+MAX_GLOBAL_AUTH_FAILURES = 25
+AUTH_WINDOW_SECONDS = 900
+MAX_TRACKED_AUTH_IPS = 1000
+auth_lock = threading.Lock()
+auth_failures: dict = {}
+TRUSTED_HOSTS = {
+    h.strip().lower()
+    for h in os.environ.get("TRUSTED_HOSTS", "localhost,127.0.0.1").split(",")
+    if h.strip()
+}
+SNMP_COMMUNITY_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$")
+SCAN_ID_RE = re.compile(r"^[0-9a-f-]{4,32}$")
+
+
+def _is_trusted_host(host_header: str) -> bool:
+    try:
+        hostname = (urlsplit(f"//{host_header.strip()}").hostname or "").lower()
+    except ValueError:
+        return False
+    if not hostname:
+        return False
+    if hostname in TRUSTED_HOSTS:
+        return True
+    try:
+        ip = ipaddress.ip_address(hostname)
+        return ip.is_private and not ip.is_link_local and not ip.is_unspecified and not ip.is_multicast
+    except ValueError:
+        return False
+
+
+def _is_private_ip_obj(addr) -> bool:
+    return (
+        addr.version == 4
+        and addr.is_private
+        and not addr.is_link_local
+        and not addr.is_multicast
+        and not addr.is_unspecified
+        and not addr.is_reserved
+    )
+
+
+def _validate_private_ipv4(value: str, allow_loopback: bool = True) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or cleaned.startswith("-"):
+        return None
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return None
+    if not _is_private_ip_obj(addr):
+        return None
+    if not allow_loopback and addr.is_loopback:
+        return None
+    return str(addr)
+
+
+def _validate_private_target(target: str, allow_cidr: bool = True, allow_loopback: bool = True) -> str | None:
+    if not isinstance(target, str):
+        return None
+    cleaned = target.strip()
+    if not cleaned or cleaned.startswith("-"):
+        return None
+    if "/" in cleaned:
+        if not allow_cidr:
+            return None
+        try:
+            net = ipaddress.ip_network(cleaned, strict=False)
+        except ValueError:
+            return None
+        if net.version != 4 or net.prefixlen < 24:
+            return None
+        if not (net.is_private and not net.is_link_local and not net.is_multicast and not net.is_unspecified and not net.is_reserved):
+            return None
+        if not allow_loopback and net.is_loopback:
+            return None
+        return str(net)
+    return _validate_private_ipv4(cleaned, allow_loopback=allow_loopback)
+
+
+def _check_auth_rate_limit(client_ip: str, now_ts: float) -> tuple[bool, int]:
+    bucket_key = client_ip if client_ip in auth_failures or len(auth_failures) < MAX_TRACKED_AUTH_IPS else "__overflow__"
+    for key, limit in (("__global__", MAX_GLOBAL_AUTH_FAILURES), (bucket_key, MAX_AUTH_FAILURES)):
+        rec = auth_failures.get(key)
+        if not rec:
+            continue
+        if rec["reset_at"] <= now_ts:
+            auth_failures.pop(key, None)
+            continue
+        if rec["count"] >= limit:
+            return False, max(1, int(rec["reset_at"] - now_ts))
+    return True, 0
+
+
+def _record_auth_failure(client_ip: str, now_ts: float) -> None:
+    expired = [k for k, v in auth_failures.items() if v["reset_at"] <= now_ts]
+    for k in expired:
+        auth_failures.pop(k, None)
+    bucket_key = client_ip if client_ip in auth_failures or len(auth_failures) < MAX_TRACKED_AUTH_IPS else "__overflow__"
+    for key in ("__global__", bucket_key):
+        rec = auth_failures.get(key)
+        if not rec or rec["reset_at"] <= now_ts:
+            auth_failures[key] = {"count": 1, "reset_at": now_ts + AUTH_WINDOW_SECONDS}
+        else:
+            rec["count"] += 1
+
+
+@app.before_request
+def _enforce_security_guards():
+    if not _is_trusted_host(request.host or ""):
+        return jsonify({"error": "Untrusted Host header"}), 403
+    if request.headers.get("Sec-Fetch-Site") == "cross-site":
+        return jsonify({"error": "Cross-site requests are forbidden"}), 403
+    expected_key = os.environ.get("NMAP_API_KEY", "").strip() or NMAP_API_KEY
+    if len(expected_key) < MIN_NMAP_API_KEY_LENGTH:
+        return jsonify({"error": "Nmap API authentication not configured"}), 503
+
+    client_ip = request.remote_addr or "local"
+    now_ts = time.time()
+    with auth_lock:
+        allowed, retry_after = _check_auth_rate_limit(client_ip, now_ts)
+    if not allowed:
+        resp = jsonify({"error": "Too many authentication attempts"})
+        resp.status_code = 429
+        resp.headers["Retry-After"] = str(retry_after)
+        return resp
+
+    provided_key = request.headers.get("X-API-Key", "")
+    if not provided_key:
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer "):
+            provided_key = auth_header[7:].strip()
+    if not provided_key or not hmac.compare_digest(provided_key, expected_key):
+        with auth_lock:
+            _record_auth_failure(client_ip, now_ts)
+        return jsonify({"error": "Unauthorized"}), 401
+    with auth_lock:
+        auth_failures.pop(client_ip, None)
+
+
+def _update_scan(scan_id: str, **fields) -> None:
+    with scans_lock:
+        if scan_id in scans:
+            scans[scan_id].update(fields)
+
+
+def _append_scan_error(scan_id: str, host: str, error_msg: str) -> None:
+    with scans_lock:
+        if scan_id in scans:
+            scans[scan_id]["errors_list"].append({"host": host, "error": error_msg})
 
 
 def estimate_total_hosts(target: str) -> int:
@@ -106,25 +268,29 @@ def run_scan(scan_id: str, target: str, arguments: str, scan_type: str):
     
     For 'quick' scans (ping sweep only), skip step 2.
     """
-    scans[scan_id]["status"] = "running"
-    scans[scan_id]["started_at"] = datetime.now().isoformat()
-    scans[scan_id]["progress"] = 0
-    scans[scan_id]["progress_message"] = "Starting scan..."
-    scans[scan_id]["results"] = []
-    scans[scan_id]["hosts_scanned"] = 0
-    scans[scan_id]["hosts_total"] = 0
-    scans[scan_id]["errors_list"] = []
+    _update_scan(
+        scan_id,
+        status="running",
+        started_at=datetime.now().isoformat(),
+        progress=0,
+        progress_message="Starting scan...",
+        results=[],
+        hosts_scanned=0,
+        hosts_total=0,
+        errors_list=[],
+    )
 
     try:
         nm = nmap.PortScanner()
 
         # ── Phase 1: Discovery (ping sweep) ──
-        scans[scan_id]["progress_message"] = "Phase 1: Discovering live hosts..."
-        scans[scan_id]["progress"] = 2
+        _update_scan(scan_id, progress_message="Phase 1: Discovering live hosts...", progress=2)
 
-        if cancel_flags.get(scan_id):
-            scans[scan_id]["status"] = "cancelled"
-            scans[scan_id]["completed_at"] = datetime.now().isoformat()
+        with scans_lock:
+            is_cancelled = bool(cancel_flags.get(scan_id))
+            started_at_iso = scans.get(scan_id, {}).get("started_at")
+        if is_cancelled:
+            _update_scan(scan_id, status="cancelled", completed_at=datetime.now().isoformat())
             return
 
         nm.scan(hosts=target, arguments="-sn -T4")
@@ -150,45 +316,57 @@ def run_scan(scan_id: str, target: str, arguments: str, scan_type: str):
                     host_data["vendor"] = nm[host]["vendor"][first_mac]
                 results.append(host_data)
 
-            scans[scan_id]["status"] = "completed"
-            scans[scan_id]["completed_at"] = datetime.now().isoformat()
-            scans[scan_id]["results"] = results
-            scans[scan_id]["host_count"] = len(results)
-            scans[scan_id]["hosts_scanned"] = len(results)
-            scans[scan_id]["hosts_total"] = len(results)
-            scans[scan_id]["progress"] = 100
-            scans[scan_id]["progress_message"] = f"Complete — {len(results)} hosts found"
-            scans[scan_id]["command"] = nm.command_line()
+            _update_scan(
+                scan_id,
+                status="completed",
+                completed_at=datetime.now().isoformat(),
+                results=results,
+                host_count=len(results),
+                hosts_scanned=len(results),
+                hosts_total=len(results),
+                progress=100,
+                progress_message=f"Complete — {len(results)} hosts found",
+                command=nm.command_line(),
+            )
             return
 
         # ── Phase 2: Deep scan each host individually ──
         total_hosts = len(live_hosts)
-        scans[scan_id]["hosts_total"] = total_hosts
-        scans[scan_id]["progress"] = 5
-        scans[scan_id]["progress_message"] = f"Found {total_hosts} live hosts. Starting deep scan..."
+        _update_scan(
+            scan_id,
+            hosts_total=total_hosts,
+            progress=5,
+            progress_message=f"Found {total_hosts} live hosts. Starting deep scan...",
+        )
 
         if total_hosts == 0:
-            scans[scan_id]["status"] = "completed"
-            scans[scan_id]["completed_at"] = datetime.now().isoformat()
-            scans[scan_id]["host_count"] = 0
-            scans[scan_id]["progress"] = 100
-            scans[scan_id]["progress_message"] = "No live hosts found"
+            _update_scan(
+                scan_id,
+                status="completed",
+                completed_at=datetime.now().isoformat(),
+                host_count=0,
+                progress=100,
+                progress_message="No live hosts found",
+            )
             return
 
         results = []
         for idx, host in enumerate(live_hosts):
-            # Check for cancellation
-            if cancel_flags.get(scan_id):
-                scans[scan_id]["status"] = "cancelled"
-                scans[scan_id]["completed_at"] = datetime.now().isoformat()
-                scans[scan_id]["progress_message"] = f"Cancelled after {idx}/{total_hosts} hosts"
-                scans[scan_id]["results"] = results
-                scans[scan_id]["host_count"] = len(results)
+            with scans_lock:
+                is_cancelled = bool(cancel_flags.get(scan_id))
+            if is_cancelled:
+                _update_scan(
+                    scan_id,
+                    status="cancelled",
+                    completed_at=datetime.now().isoformat(),
+                    progress_message=f"Cancelled after {idx}/{total_hosts} hosts",
+                    results=list(results),
+                    host_count=len(results),
+                )
                 return
 
-            # Update progress
             progress = 5 + int((idx / total_hosts) * 90)  # 5-95%
-            elapsed = (datetime.now() - datetime.fromisoformat(scans[scan_id]["started_at"])).total_seconds()
+            elapsed = (datetime.now() - datetime.fromisoformat(started_at_iso)).total_seconds() if started_at_iso else 0
             eta = ""
             if idx > 0:
                 per_host = elapsed / idx
@@ -198,67 +376,60 @@ def run_scan(scan_id: str, target: str, arguments: str, scan_type: str):
                 else:
                     eta = f" — ETA: {int(remaining)}s"
 
-            scans[scan_id]["progress"] = progress
-            scans[scan_id]["hosts_scanned"] = idx
-            scans[scan_id]["progress_message"] = f"Scanning {host} ({idx + 1}/{total_hosts}){eta}"
-            scans[scan_id]["elapsed_seconds"] = int(elapsed)
+            _update_scan(
+                scan_id,
+                progress=progress,
+                hosts_scanned=idx,
+                progress_message=f"Scanning {host} ({idx + 1}/{total_hosts}){eta}",
+                elapsed_seconds=int(elapsed),
+            )
 
             try:
-                # Scan individual host with timeout (max 120s per host)
                 host_nm = nmap.PortScanner()
                 host_nm.scan(hosts=host, arguments=f"{arguments} --host-timeout 120s")
 
                 if host in host_nm.all_hosts():
                     host_data = parse_host_result(host_nm, host)
                     results.append(host_data)
-                    # Update results in real-time
-                    scans[scan_id]["results"] = results
-                    scans[scan_id]["host_count"] = len(results)
+                    _update_scan(scan_id, results=list(results), host_count=len(results))
                 else:
-                    # Host didn't respond during deep scan
-                    scans[scan_id]["errors_list"].append({
-                        "host": host,
-                        "error": "No response during deep scan (timeout)"
-                    })
+                    _append_scan_error(scan_id, host, "No response during deep scan (timeout)")
 
-            except Exception as e:
-                scans[scan_id]["errors_list"].append({
-                    "host": host,
-                    "error": str(e)[:200]
-                })
+            except Exception:
+                _append_scan_error(scan_id, host, "Host scan failed")
 
-        # ── Done ──
-        elapsed = (datetime.now() - datetime.fromisoformat(scans[scan_id]["started_at"])).total_seconds()
-        scans[scan_id]["status"] = "completed"
-        scans[scan_id]["completed_at"] = datetime.now().isoformat()
-        scans[scan_id]["results"] = results
-        scans[scan_id]["host_count"] = len(results)
-        scans[scan_id]["hosts_scanned"] = total_hosts
-        scans[scan_id]["progress"] = 100
-        scans[scan_id]["elapsed_seconds"] = int(elapsed)
-        scans[scan_id]["progress_message"] = f"Complete — {len(results)} hosts scanned in {int(elapsed / 60)}m {int(elapsed % 60)}s"
-        
-        try:
-            scans[scan_id]["command"] = arguments
-        except Exception:
-            pass
+        elapsed = (datetime.now() - datetime.fromisoformat(started_at_iso)).total_seconds() if started_at_iso else 0
+        _update_scan(
+            scan_id,
+            status="completed",
+            completed_at=datetime.now().isoformat(),
+            results=results,
+            host_count=len(results),
+            hosts_scanned=total_hosts,
+            progress=100,
+            elapsed_seconds=int(elapsed),
+            progress_message=f"Complete — {len(results)} hosts scanned in {int(elapsed / 60)}m {int(elapsed % 60)}s",
+            command=arguments,
+        )
 
-    except Exception as e:
-        scans[scan_id]["status"] = "error"
-        scans[scan_id]["error"] = str(e)
-        scans[scan_id]["completed_at"] = datetime.now().isoformat()
-        scans[scan_id]["progress"] = 0
-        scans[scan_id]["progress_message"] = f"Error: {str(e)[:200]}"
+    except Exception as exc:
+        app.logger.exception("Scan %s failed: %s", scan_id, exc)
+        _update_scan(
+            scan_id,
+            status="error",
+            error="Scan failed",
+            completed_at=datetime.now().isoformat(),
+            progress=0,
+            progress_message="Error during scan",
+        )
 
     finally:
-        # Cleanup cancel flag
-        cancel_flags.pop(scan_id, None)
-
-    # Cleanup old scans
-    if len(scans) > MAX_STORED_SCANS:
-        oldest_keys = sorted(scans.keys(), key=lambda k: scans[k].get("started_at", ""))[:10]
-        for k in oldest_keys:
-            del scans[k]
+        with scans_lock:
+            cancel_flags.pop(scan_id, None)
+            if len(scans) > MAX_STORED_SCANS:
+                oldest_keys = sorted(scans.keys(), key=lambda k: scans[k].get("started_at", ""))[:10]
+                for k in oldest_keys:
+                    scans.pop(k, None)
 
 
 @app.route("/health")
@@ -267,76 +438,75 @@ def health():
     try:
         nm = nmap.PortScanner()
         version = nm.nmap_version()
+        with scans_lock:
+            active_scans = sum(1 for s in scans.values() if s.get("status") in ("queued", "running"))
         return jsonify({
             "status": "ok",
             "nmap_version": f"{version[0]}.{version[1]}",
-            "active_scans": sum(1 for s in scans.values() if s.get("status") == "running"),
+            "active_scans": active_scans,
         })
-    except Exception as e:
-        return jsonify({"status": "error", "error": str(e)}), 500
+    except Exception:
+        return jsonify({"status": "error", "error": "Nmap health check failed"}), 500
 
 
 @app.route("/scan", methods=["POST"])
 def start_scan():
     """
-    Start an async nmap scan with progress tracking.
+    Start an async nmap scan with strict preset enforcement.
 
     JSON body:
-      target: str — IP, hostname, or CIDR subnet (required)
-      flags: str — nmap flags (default: "-sV -O -T4")
-      scan_type: str — "quick", "full", "os", "vuln" (presets)
+      target: str — Private IPv4 or /24../32 CIDR subnet (required)
+      scan_type: str — "quick", "ports", "full", "os", "aggressive", "vuln"
     """
-    data = request.get_json(force=True, silent=True) or {}
-    target = data.get("target", "").strip()
+    if not request.is_json:
+        return jsonify({"error": "Content-Type application/json required"}), 415
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid JSON object"}), 400
 
+    raw_target = data.get("target", "")
+    target = _validate_private_target(raw_target, allow_cidr=True, allow_loopback=True)
     if not target:
-        return jsonify({"error": "target is required"}), 400
+        return jsonify({"error": "Only valid private IPv4 addresses or /24../32 CIDRs are allowed"}), 403
 
-    # Prevent scanning external IPs (safety)
-    if not any(target.startswith(prefix) for prefix in [
-        "192.168.", "10.", "172.16.", "172.17.", "172.18.", "172.19.",
-        "172.20.", "172.21.", "172.22.", "172.23.", "172.24.", "172.25.",
-        "172.26.", "172.27.", "172.28.", "172.29.", "172.30.", "172.31.",
-        "127.", "localhost"
-    ]):
-        return jsonify({"error": "Only private/local network targets allowed"}), 403
-
-    # Check if there's already a running scan
-    running = [s for s in scans.values() if s.get("status") == "running"]
-    if running:
-        return jsonify({
-            "error": "A scan is already running. Cancel it first or wait for completion.",
-            "running_scan": running[0].get("id"),
-        }), 409
-
-    # Scan type presets
     scan_type = data.get("scan_type", "full")
     presets = {
-        "quick": "-sn -T4",                          # Ping sweep only
-        "ports": "-sS -T4 --top-ports 100",          # Top 100 ports
-        "full": "-sV -O -T4 --top-ports 1000",       # Service + OS detection
-        "os": "-O -T4",                               # OS detection only
-        "aggressive": "-A -T4 --top-ports 1000",      # Everything
-        "vuln": "-sV --script=vuln -T4 --top-ports 100",  # Vulnerability scan
+        "quick": "-sn -T4",
+        "ports": "-sS -T4 --top-ports 100",
+        "full": "-sV -O -T4 --top-ports 1000",
+        "os": "-O -T4",
+        "aggressive": "-A -T4 --top-ports 1000",
+        "vuln": "-sV --script=vuln -T4 --top-ports 100",
     }
+    if not isinstance(scan_type, str) or scan_type not in presets:
+        return jsonify({"error": "Invalid scan_type preset"}), 400
 
-    flags = data.get("flags") or presets.get(scan_type, presets["full"])
-
+    # User-supplied flags are ignored to prevent arbitrary Nmap argument injection
+    flags = presets[scan_type]
     scan_id = str(uuid.uuid4())[:8]
-    scans[scan_id] = {
-        "id": scan_id,
-        "target": target,
-        "flags": flags,
-        "scan_type": scan_type,
-        "status": "queued",
-        "created_at": datetime.now().isoformat(),
-        "progress": 0,
-        "progress_message": "Queued...",
-        "hosts_scanned": 0,
-        "hosts_total": 0,
-        "results": [],
-        "errors_list": [],
-    }
+
+    with scans_lock:
+        running = [s for s in scans.values() if s.get("status") in ("queued", "running")]
+        if running:
+            return jsonify({
+                "error": "A scan is already running. Cancel it first or wait for completion.",
+                "running_scan": running[0].get("id"),
+            }), 409
+
+        scans[scan_id] = {
+            "id": scan_id,
+            "target": target,
+            "flags": flags,
+            "scan_type": scan_type,
+            "status": "queued",
+            "created_at": datetime.now().isoformat(),
+            "progress": 0,
+            "progress_message": "Queued...",
+            "hosts_scanned": 0,
+            "hosts_total": 0,
+            "results": [],
+            "errors_list": [],
+        }
 
     thread = threading.Thread(
         target=run_scan,
@@ -356,40 +526,39 @@ def start_scan():
 @app.route("/scan/<scan_id>")
 def get_scan(scan_id):
     """Get scan results + progress by ID."""
-    if scan_id not in scans:
-        return jsonify({"error": "Scan not found"}), 404
-    
-    scan = scans[scan_id]
-    
-    # Add elapsed time if still running
-    if scan.get("status") == "running" and scan.get("started_at"):
-        elapsed = (datetime.now() - datetime.fromisoformat(scan["started_at"])).total_seconds()
-        scan["elapsed_seconds"] = int(elapsed)
-    
-    return jsonify(scan)
+    if not SCAN_ID_RE.match(scan_id):
+        return jsonify({"error": "Invalid scan ID"}), 400
+    with scans_lock:
+        if scan_id not in scans:
+            return jsonify({"error": "Scan not found"}), 404
+        scan_copy = copy.deepcopy(scans[scan_id])
+        if scan_copy.get("status") == "running" and scan_copy.get("started_at"):
+            elapsed = (datetime.now() - datetime.fromisoformat(scan_copy["started_at"])).total_seconds()
+            scan_copy["elapsed_seconds"] = int(elapsed)
+    return jsonify(scan_copy)
 
 
 @app.route("/scan/<scan_id>/cancel", methods=["POST"])
 def cancel_scan(scan_id):
     """Cancel a running scan."""
-    if scan_id not in scans:
-        return jsonify({"error": "Scan not found"}), 404
-    
-    if scans[scan_id].get("status") != "running":
-        return jsonify({"error": "Scan is not running"}), 400
-    
-    cancel_flags[scan_id] = True
-    scans[scan_id]["progress_message"] = "Cancelling..."
-    
+    if not SCAN_ID_RE.match(scan_id):
+        return jsonify({"error": "Invalid scan ID"}), 400
+    with scans_lock:
+        if scan_id not in scans:
+            return jsonify({"error": "Scan not found"}), 404
+        if scans[scan_id].get("status") not in ("queued", "running"):
+            return jsonify({"error": "Scan is not running"}), 400
+        cancel_flags[scan_id] = True
+        scans[scan_id]["progress_message"] = "Cancelling..."
     return jsonify({"status": "cancelling", "scan_id": scan_id})
 
 
 @app.route("/scans")
 def list_scans():
     """List all scans with their status and progress."""
-    scan_list = []
-    for sid, s in sorted(scans.items(), key=lambda x: x[1].get("created_at", ""), reverse=True):
-        scan_list.append({
+    with scans_lock:
+        items = sorted(scans.items(), key=lambda x: x[1].get("created_at", ""), reverse=True)
+        scan_list = [{
             "id": sid,
             "target": s.get("target"),
             "scan_type": s.get("scan_type"),
@@ -402,46 +571,45 @@ def list_scans():
             "created_at": s.get("created_at"),
             "completed_at": s.get("completed_at"),
             "elapsed_seconds": s.get("elapsed_seconds", 0),
-        })
+        } for sid, s in items]
     return jsonify({"scans": scan_list})
 
 
 @app.route("/quick/<ip>")
 def quick_scan(ip):
-    """
-    Synchronous quick scan of a single host.
-    Returns immediately with results (may take 10-30 seconds).
-    """
-    if not any(ip.startswith(prefix) for prefix in ["192.168.", "10.", "172.", "127."]):
-        return jsonify({"error": "Only private IPs allowed"}), 403
+    """Synchronous quick scan of a single private IPv4 host."""
+    validated_ip = _validate_private_ipv4(ip, allow_loopback=True)
+    if not validated_ip:
+        return jsonify({"error": "Only valid single private IPv4 addresses are allowed"}), 403
 
     try:
         nm = nmap.PortScanner()
-        nm.scan(hosts=ip, arguments="-sV -O -T4 --top-ports 20 --host-timeout 60s")
+        nm.scan(hosts=validated_ip, arguments="-sV -O -T4 --top-ports 20 --host-timeout 60s")
 
-        if ip not in nm.all_hosts():
-            return jsonify({"ip": ip, "state": "down", "error": "Host not found or not responding"})
+        if validated_ip not in nm.all_hosts():
+            return jsonify({"ip": validated_ip, "state": "down", "error": "Host not found or not responding"})
 
-        return jsonify(parse_host_result(nm, ip))
+        return jsonify(parse_host_result(nm, validated_ip))
 
-    except Exception as e:
-        return jsonify({"ip": ip, "error": str(e)}), 500
+    except Exception as exc:
+        app.logger.exception("Quick scan failed: %s", exc)
+        return jsonify({"ip": validated_ip, "error": "Quick scan failed"}), 500
 
 
 @app.route("/discover/<subnet>")
 def discover_subnet(subnet):
     """
-    Quick ping sweep of a subnet to find live hosts.
-    e.g., /discover/192.168.2.0/24
+    Quick ping sweep of a private subnet (/24../32) to find live hosts.
+    e.g., /discover/192.168.2.0_24
     """
-    target = subnet.replace("_", "/")  # Allow URL-safe format
-
-    if not any(target.startswith(prefix) for prefix in ["192.168.", "10.", "172."]):
-        return jsonify({"error": "Only private subnets allowed"}), 403
+    raw_target = subnet.replace("_", "/")
+    validated_target = _validate_private_target(raw_target, allow_cidr=True, allow_loopback=False)
+    if not validated_target:
+        return jsonify({"error": "Only private IPv4 subnets (/24../32) allowed"}), 403
 
     try:
         nm = nmap.PortScanner()
-        nm.scan(hosts=target, arguments="-sn -T4")
+        nm.scan(hosts=validated_target, arguments="-sn -T4")
 
         hosts = []
         for h in nm.all_hosts():
@@ -460,14 +628,15 @@ def discover_subnet(subnet):
             hosts.append(host_info)
 
         return jsonify({
-            "subnet": target,
+            "subnet": validated_target,
             "host_count": len(hosts),
             "hosts": sorted(hosts, key=lambda x: [int(p) for p in x["ip"].split(".")]),
             "command": nm.command_line(),
         })
 
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    except Exception as exc:
+        app.logger.exception("Subnet discovery failed: %s", exc)
+        return jsonify({"error": "Subnet discovery failed"}), 500
 
 
 # ─── OUI Vendor Lookup ───────────────────────────────────────
@@ -542,37 +711,56 @@ def lookup_vendor(mac: str) -> str:
 
 
 # ─── ARP Table via SNMP ─────────────────────────────────────
-@app.route("/arp", methods=["GET"])
+@app.route("/arp", methods=["GET", "POST"])
 def get_arp_table():
     """
     Pull ARP table from a gateway/switch via SNMP.
-    Query params:
-      - gateway: IP of the device to query (default: 192.168.2.1)
-      - community: SNMP community string (default: public)
+    Accepts JSON body {"gateway": ..., "community": ...} on POST (preferred so secrets stay out of URLs),
+    or falls back to SNMP_COMMUNITY env var / X-SNMP-Community header without requiring query secrets.
     """
-    gateway = request.args.get("gateway", "192.168.2.1")
-    community = request.args.get("community", "public")
+    payload = {}
+    if request.method == "POST":
+        if not request.is_json:
+            return jsonify({"error": "Content-Type application/json required"}), 415
+        parsed = request.get_json(silent=True)
+        if not isinstance(parsed, dict):
+            return jsonify({"error": "Invalid JSON object"}), 400
+        payload = parsed
+
+    raw_gateway = payload.get("gateway") or request.args.get("gateway") or "192.168.2.1"
+    gateway = _validate_private_ipv4(raw_gateway, allow_loopback=False)
+    if not gateway:
+        return jsonify({"error": "Invalid or disallowed private gateway IPv4"}), 400
+
+    community = (
+        (payload.get("community") if isinstance(payload.get("community"), str) else "")
+        or request.headers.get("X-SNMP-Community", "")
+        or os.environ.get("SNMP_COMMUNITY", "")
+    ).strip()
+    if not community:
+        return jsonify({"error": "SNMP community not configured"}), 503
+    if not SNMP_COMMUNITY_RE.match(community):
+        return jsonify({"error": "Invalid SNMP community string"}), 400
 
     try:
-        # Use snmpwalk to get ipNetToMediaPhysAddress (ARP table)
-        # OID: 1.3.6.1.2.1.4.22.1.2 = ipNetToMediaPhysAddress
+        # Use '--' before host to prevent Net-SNMP flag injection
         result = subprocess.run(
             ["snmpwalk", "-v2c", "-c", community, "-OQn", "-t", "10", "-r", "2",
-             gateway, "1.3.6.1.2.1.4.22.1.2"],
+             "--", gateway, "1.3.6.1.2.1.4.22.1.2"],
             capture_output=True, text=True, timeout=30,
         )
 
         if result.returncode != 0 and not result.stdout:
-            # Try the newer ipNetToPhysicalPhysAddress table (RFC 4293)
             result = subprocess.run(
                 ["snmpwalk", "-v2c", "-c", community, "-OQn", "-t", "10", "-r", "2",
-                 gateway, "1.3.6.1.2.1.4.35.1.4"],
+                 "--", gateway, "1.3.6.1.2.1.4.35.1.4"],
                 capture_output=True, text=True, timeout=30,
             )
 
         if result.returncode != 0 and not result.stdout:
+            app.logger.warning("SNMP walk failed for %s: %s", gateway, result.stderr.strip())
             return jsonify({
-                "error": f"SNMP walk failed: {result.stderr.strip()}",
+                "error": "SNMP query failed",
                 "gateway": gateway,
             }), 500
 
@@ -643,27 +831,37 @@ def get_arp_table():
 
     except subprocess.TimeoutExpired:
         return jsonify({"error": "SNMP query timed out", "gateway": gateway}), 504
-    except Exception as e:
-        return jsonify({"error": str(e), "gateway": gateway}), 500
+    except Exception as exc:
+        app.logger.exception("ARP SNMP lookup failed: %s", exc)
+        return jsonify({"error": "SNMP query error", "gateway": gateway}), 500
 
 
 # ─── DNS Reverse Lookups ─────────────────────────────────────
 @app.route("/dns-reverse", methods=["POST"])
 def dns_reverse_lookup():
     """
-    Batch DNS reverse (PTR) lookups for a list of IPs.
+    Batch DNS reverse (PTR) lookups for a list of private IPs.
     Body: { "ips": ["192.168.2.1", "192.168.2.2", ...] }
     Returns: { "results": { "192.168.2.1": "gateway.local", ... } }
     """
     import socket
-    data = request.get_json() or {}
-    ips = data.get("ips", [])
+    if not request.is_json:
+        return jsonify({"error": "Content-Type application/json required"}), 415
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid JSON object"}), 400
+    ips = data.get("ips")
 
-    if not ips:
-        return jsonify({"error": "No IPs provided"}), 400
+    if not isinstance(ips, list) or not ips:
+        return jsonify({"error": "ips must be a non-empty list"}), 400
+    if len(ips) > 256:
+        return jsonify({"error": "Maximum 256 IPs per request"}), 400
 
     results = {}
-    for ip in ips[:256]:  # Cap at 256
+    for raw_ip in ips:
+        ip = _validate_private_ipv4(raw_ip, allow_loopback=True)
+        if not ip:
+            continue
         try:
             hostname = socket.gethostbyaddr(ip)[0]
             if hostname and hostname != ip:

@@ -4,6 +4,7 @@
 
 import { NextResponse } from 'next/server';
 import { getPool, initDatabase } from '@/lib/db';
+import { escapeCsvCell } from '@/lib/network-validation';
 
 export async function GET(request: Request) {
   try {
@@ -37,15 +38,6 @@ export async function GET(request: Request) {
       'Last Seen', 'First Discovered', 'Subnet'
     ];
 
-    const escapeCSV = (val: string | null | undefined | number | boolean): string => {
-      if (val === null || val === undefined) return '';
-      const s = String(val);
-      if (s.includes(',') || s.includes('"') || s.includes('\n')) {
-        return `"${s.replace(/"/g, '""')}"`;
-      }
-      return s;
-    };
-
     const rows = devices.map(d => [
       d.ip,
       d.name,
@@ -67,7 +59,7 @@ export async function GET(request: Request) {
       d.last_seen ? new Date(d.last_seen).toLocaleString() : '',
       d.created_at ? new Date(d.created_at).toLocaleString() : '',
       d.subnet,
-    ].map(escapeCSV).join(','));
+    ].map(escapeCsvCell).join(','));
 
     const csv = [headers.join(','), ...rows].join('\r\n');
 
@@ -80,6 +72,6 @@ export async function GET(request: Request) {
   } catch (error: unknown) {
     const msg = error instanceof Error ? error.message : 'Unknown error';
     console.error('[Export] Error:', msg);
-    return NextResponse.json({ error: msg }, { status: 500 });
+    return NextResponse.json({ error: 'Failed to export devices' }, { status: 500 });
   }
 }

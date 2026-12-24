@@ -16,7 +16,7 @@ vi.mock('@/lib/auto-scanner', () => ({
   getAutoScannerStatus: vi.fn(),
 }));
 
-import { GET, POST } from '../network/alerts/route';
+import { GET, POST } from '../../api/network/alerts/route';
 import {
   initDatabase,
   getActiveAlerts,
@@ -31,6 +31,14 @@ import {
   runManualSweep,
   getAutoScannerStatus,
 } from '@/lib/auto-scanner';
+
+function makePostRequest(body: Record<string, unknown>): Request {
+  return new Request('http://localhost/api/network/alerts', {
+    method: 'POST',
+    body: JSON.stringify(body),
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
 
 describe('/api/network/alerts', () => {
   beforeEach(() => {
@@ -81,51 +89,62 @@ describe('/api/network/alerts', () => {
   });
 
   describe('POST', () => {
-    const post = (body: unknown) =>
-      POST(new Request('http://localhost/api/network/alerts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      }));
-
     it('handles acknowledge, acknowledge-all, run-diff, start-scanner, stop-scanner, and unknown action', async () => {
-      const missingId = await post({ action: 'acknowledge' });
+      const missingId = await POST(makePostRequest({ action: 'acknowledge' }));
       expect(missingId.status).toBe(400);
 
       vi.mocked(acknowledgeAlert).mockResolvedValueOnce(true);
-      const ack = await post({ action: 'acknowledge', id: 5, acknowledgedBy: 'soc' });
+      const ack = await POST(makePostRequest({ action: 'acknowledge', id: 5, acknowledgedBy: 'soc' }));
       expect(await ack.json()).toEqual({ success: true, id: 5 });
 
       vi.mocked(acknowledgeAllAlerts).mockResolvedValueOnce(4);
-      const ackAll = await post({ action: 'acknowledge-all', acknowledgedBy: 'soc' });
+      const ackAll = await POST(makePostRequest({ action: 'acknowledge-all', acknowledgedBy: 'soc' }));
       expect(await ackAll.json()).toEqual({ success: true, acknowledged: 4 });
 
       vi.mocked(runManualSweep).mockResolvedValueOnce({ hostsFound: 12, newAlerts: 2 });
-      const diff = await post({ action: 'run-diff' });
+      const diff = await POST(makePostRequest({ action: 'run-diff' }));
       expect(await diff.json()).toEqual({ success: true, hostsFound: 12, newAlerts: 2 });
 
-      const start1 = await post({ action: 'start-scanner', intervalMinutes: 10, subnet: '10.0.0' });
+      const start1 = await POST(makePostRequest({ action: 'start-scanner', intervalMinutes: 10, subnet: '10.0.0' }));
       expect(startAutoScanner).toHaveBeenCalledWith(600000, '10.0.0');
       expect((await start1.json()).success).toBe(true);
 
-      await post({ action: 'start-scanner' });
+      await POST(makePostRequest({ action: 'start-scanner' }));
       expect(startAutoScanner).toHaveBeenLastCalledWith(undefined, undefined);
 
-      const stop = await post({ action: 'stop-scanner' });
+      const stop = await POST(makePostRequest({ action: 'stop-scanner' }));
       expect(stopAutoScanner).toHaveBeenCalled();
       expect((await stop.json()).success).toBe(true);
 
-      const unknown = await post({ action: 'nope' });
+      const unknown = await POST(makePostRequest({ action: 'nope' }));
       expect(unknown.status).toBe(400);
     });
 
+    it.each(['192.168.2 & calc', '192.168.999', '192.168.2.1'])(
+      'returns 400 and skips startAutoScanner for invalid subnet: %s',
+      async (badSubnet) => {
+        const res = await POST(makePostRequest({ action: 'start-scanner', subnet: badSubnet }));
+        expect(res.status).toBe(400);
+        expect(startAutoScanner).not.toHaveBeenCalled();
+      }
+    );
+
+    it.each([0, '5; calc' as unknown])(
+      'returns 400 and skips startAutoScanner for invalid intervalMinutes: %s',
+      async (badInterval) => {
+        const res = await POST(makePostRequest({ action: 'start-scanner', intervalMinutes: badInterval }));
+        expect(res.status).toBe(400);
+        expect(startAutoScanner).not.toHaveBeenCalled();
+      }
+    );
+
     it('handles POST errors with 500', async () => {
       vi.mocked(initDatabase).mockRejectedValueOnce(new Error('write err'));
-      const res = await post({ action: 'stop-scanner' });
+      const res = await POST(makePostRequest({ action: 'stop-scanner' }));
       expect(res.status).toBe(500);
 
       vi.mocked(initDatabase).mockRejectedValueOnce('raw err');
-      const res2 = await post({ action: 'stop-scanner' });
+      const res2 = await POST(makePostRequest({ action: 'stop-scanner' }));
       expect(res2.status).toBe(500);
     });
   });

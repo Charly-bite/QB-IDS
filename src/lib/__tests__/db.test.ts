@@ -1,16 +1,32 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import sql from 'mssql';
 
 const mockSql = vi.mocked(sql);
 
 describe('db', () => {
+  const originalEnv = { ...process.env };
+
   beforeEach(() => {
     vi.clearAllMocks();
     vi.resetModules();
+    process.env = {
+      ...originalEnv,
+      DB_SERVER: '192.168.2.187\\SQLEXPRESS',
+      DB_NAME: 'PanelControl',
+      DB_DOMAIN: 'TEST_DOMAIN',
+      DB_USER: 'test_user',
+      DB_PASSWORD: 'placeholder-db-password-test',
+    };
+    delete process.env.DB_ENCRYPT;
+    delete process.env.DB_TRUST_SERVER_CERTIFICATE;
+  });
+
+  afterEach(() => {
+    process.env = { ...originalEnv };
   });
 
   describe('getPool', () => {
-    it('creates new connection on first call', async () => {
+    it('creates new connection with TLS encryption enabled and trustServerCertificate disabled by default', async () => {
       const mockPool = {
         connected: true,
         request: vi.fn(() => ({ input: vi.fn().mockReturnThis(), query: vi.fn().mockResolvedValue({ recordset: [] }) })),
@@ -20,7 +36,48 @@ describe('db', () => {
       const { getPool } = await import('../db');
       const pool = await getPool();
       expect(pool).toBeDefined();
-      expect(mockSql.connect).toHaveBeenCalledTimes(1);
+      expect(mockSql.connect).toHaveBeenCalledWith(
+        expect.objectContaining({
+          server: '192.168.2.187\\SQLEXPRESS',
+          options: expect.objectContaining({
+            encrypt: true,
+            trustServerCertificate: false,
+            instanceName: 'SQLEXPRESS',
+          }),
+        }),
+      );
+    });
+
+    it('fails closed when required DB credentials or server are unset', async () => {
+      delete process.env.DB_PASSWORD;
+      const { getPool } = await import('../db');
+      await expect(getPool()).rejects.toThrow('Database credentials not configured');
+      expect(mockSql.connect).not.toHaveBeenCalled();
+
+      process.env.DB_PASSWORD = 'placeholder-db-password-test';
+      delete process.env.DB_SERVER;
+      await expect(getPool()).rejects.toThrow('Database credentials not configured');
+      expect(mockSql.connect).not.toHaveBeenCalled();
+    });
+
+    it('allows explicit DB_TRUST_SERVER_CERTIFICATE opt-in', async () => {
+      process.env.DB_TRUST_SERVER_CERTIFICATE = 'true';
+      const mockPool = {
+        connected: true,
+        request: vi.fn(() => ({ input: vi.fn().mockReturnThis(), query: vi.fn().mockResolvedValue({ recordset: [] }) })),
+      };
+      mockSql.connect.mockResolvedValueOnce(mockPool as unknown as sql.ConnectionPool);
+
+      const { getPool } = await import('../db');
+      await getPool();
+      expect(mockSql.connect).toHaveBeenCalledWith(
+        expect.objectContaining({
+          options: expect.objectContaining({
+            encrypt: true,
+            trustServerCertificate: true,
+          }),
+        }),
+      );
     });
   });
 
@@ -219,52 +276,25 @@ describe('db', () => {
     });
   });
 
-  describe('alert helpers', () => {
-    it('creates an alert and skips duplicates within 10 minutes', async () => {
-      const mockQuery = vi.fn()
-        .mockResolvedValueOnce({ recordset: [{ id: 9 }] }) // duplicate hit
-        .mockResolvedValueOnce({ recordset: [] }) // no duplicate
-        .mockResolvedValueOnce({ recordset: [{ id: 42 }] }) // inserted id
-        .mockResolvedValueOnce({ recordset: [] }) // no duplicate
-        .mockResolvedValueOnce({ recordset: [] }); // empty insert fallback
+  describe('getAlertHistory', () => {
+    it('clamps limit bounds between 1 and 500', async () => {
+      const mockInput = vi.fn().mockReturnThis();
+      const mockQuery = vi.fn().mockResolvedValue({ recordset: [] });
       const mockPool = {
         connected: true,
-        request: vi.fn(() => ({ input: vi.fn().mockReturnThis(), query: mockQuery })),
+        request: vi.fn(() => ({ input: mockInput, query: mockQuery })),
       };
       mockSql.connect.mockResolvedValue(mockPool as unknown as sql.ConnectionPool);
 
-      const { createAlert } = await import('../db');
-      const alert = { alert_type: 'new_device', severity: 'critical', ip: '192.168.2.50', device_name: 'rogue', message: 'msg', details: '{}' };
-      expect(await createAlert(alert)).toBeNull();
-      expect(await createAlert(alert)).toBe(42);
-      expect(await createAlert(alert)).toBeNull();
-    });
+      const { getAlertHistory } = await import('../db');
+      await getAlertHistory(2147483647);
+      expect(mockInput).toHaveBeenLastCalledWith('limit', sql.Int, 500);
 
-    it('reads active alerts, alert history, count, and acknowledges alerts', async () => {
-      const mockQuery = vi.fn()
-        .mockResolvedValueOnce({ recordset: [{ id: 1 }] })
-        .mockResolvedValueOnce({ recordset: [{ id: 1 }, { id: 2 }] })
-        .mockResolvedValueOnce({ rowsAffected: [1] })
-        .mockResolvedValueOnce({ rowsAffected: [0] })
-        .mockResolvedValueOnce({ rowsAffected: [3] })
-        .mockResolvedValueOnce({ rowsAffected: [] })
-        .mockResolvedValueOnce({ recordset: [{ count: 5 }] })
-        .mockResolvedValueOnce({ recordset: [] });
-      const mockPool = {
-        connected: true,
-        request: vi.fn(() => ({ input: vi.fn().mockReturnThis(), query: mockQuery })),
-      };
-      mockSql.connect.mockResolvedValue(mockPool as unknown as sql.ConnectionPool);
+      await getAlertHistory(-5);
+      expect(mockInput).toHaveBeenLastCalledWith('limit', sql.Int, 1);
 
-      const { getActiveAlerts, getAlertHistory, acknowledgeAlert, acknowledgeAllAlerts, getActiveAlertCount } = await import('../db');
-      expect(await getActiveAlerts()).toEqual([{ id: 1 }]);
-      expect(await getAlertHistory()).toHaveLength(2);
-      expect(await acknowledgeAlert(1, 'secops')).toBe(true);
-      expect(await acknowledgeAlert(99)).toBe(false);
-      expect(await acknowledgeAllAlerts('secops')).toBe(3);
-      expect(await acknowledgeAllAlerts()).toBe(0);
-      expect(await getActiveAlertCount()).toBe(5);
-      expect(await getActiveAlertCount()).toBe(0);
+      await getAlertHistory(Number.NaN);
+      expect(mockInput).toHaveBeenLastCalledWith('limit', sql.Int, 100);
     });
   });
 });

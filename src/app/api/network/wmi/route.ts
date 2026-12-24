@@ -4,6 +4,7 @@
 
 import { NextResponse } from 'next/server';
 import { queryWMI } from '@/lib/wmi-probe';
+import { isValidIPv4 } from '@/lib/network-validation';
 
 export async function POST(request: Request) {
   try {
@@ -11,6 +12,9 @@ export async function POST(request: Request) {
 
     if (!ip || typeof ip !== 'string') {
       return NextResponse.json({ error: 'IP address is required' }, { status: 400 });
+    }
+    if (!isValidIPv4(ip)) {
+      return NextResponse.json({ error: 'Invalid IPv4 address' }, { status: 400 });
     }
 
     console.log(`[WMI] Querying ${ip}...`);

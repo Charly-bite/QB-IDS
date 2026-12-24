@@ -75,11 +75,20 @@ function buildMDNSQuery(serviceType: string): Buffer {
  */
 function parseDNSName(buf: Buffer, offset: number): { name: string; newOffset: number } {
   const parts: string[] = [];
+  const visitedOffsets = new Set<number>();
+  const MAX_JUMPS = 16;
+  const MAX_LABELS = 128;
+  let jumps = 0;
   let currentOffset = offset;
   let jumped = false;
-  let jumpOffset = 0;
+  let jumpOffset = offset;
 
-  while (currentOffset < buf.length) {
+  while (currentOffset >= 0 && currentOffset < buf.length && parts.length < MAX_LABELS) {
+    if (visitedOffsets.has(currentOffset)) {
+      break;
+    }
+    visitedOffsets.add(currentOffset);
+
     const len = buf.readUInt8(currentOffset);
 
     if (len === 0) {
@@ -89,16 +98,34 @@ function parseDNSName(buf: Buffer, offset: number): { name: string; newOffset: n
 
     // Compression pointer
     if ((len & 0xC0) === 0xC0) {
+      if (currentOffset + 1 >= buf.length) {
+        currentOffset = buf.length;
+        break;
+      }
       if (!jumped) jumpOffset = currentOffset + 2;
       jumped = true;
-      currentOffset = ((len & 0x3F) << 8) | buf.readUInt8(currentOffset + 1);
+      jumps++;
+      if (jumps > MAX_JUMPS) {
+        break;
+      }
+      const nextOffset = ((len & 0x3F) << 8) | buf.readUInt8(currentOffset + 1);
+      if (nextOffset >= buf.length || visitedOffsets.has(nextOffset)) {
+        break;
+      }
+      currentOffset = nextOffset;
       continue;
     }
 
-    currentOffset++;
-    if (currentOffset + len <= buf.length) {
-      parts.push(buf.toString('utf-8', currentOffset, currentOffset + len));
+    // Reject reserved non-label length bits
+    if ((len & 0xC0) !== 0) {
+      break;
     }
+
+    currentOffset++;
+    if (currentOffset + len > buf.length) {
+      break;
+    }
+    parts.push(buf.toString('utf-8', currentOffset, currentOffset + len));
     currentOffset += len;
   }
 

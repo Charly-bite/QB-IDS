@@ -8,8 +8,21 @@
  *   NMAP_API_URL — e.g. http://192.168.2.134:5001
  */
 
+import {
+  isValidIdentifier,
+  isValidPrivateCidr,
+  isValidPrivateIPv4,
+  isValidPrivateNmapTarget,
+} from '@/lib/network-validation';
+
+const VALID_SCAN_TYPES: readonly ScanType[] = ['quick', 'ports', 'full', 'os', 'aggressive', 'vuln'];
+
 function getApiUrl(): string {
   return process.env.NMAP_API_URL || 'http://192.168.2.134:5001';
+}
+
+function getApiKey(): string {
+  return process.env.NMAP_API_KEY || '';
 }
 
 interface FetchOptions {
@@ -33,6 +46,8 @@ async function nmapRequest<T = unknown>(
     const headers: Record<string, string> = {
       'Accept': 'application/json',
     };
+    const apiKey = getApiKey();
+    if (apiKey) headers['X-API-Key'] = apiKey;
     if (body) headers['Content-Type'] = 'application/json';
 
     const res = await fetch(url, {
@@ -135,6 +150,12 @@ export type ScanType = 'quick' | 'ports' | 'full' | 'os' | 'aggressive' | 'vuln'
  * Poll with getScanResult() to check progress.
  */
 export async function startScan(target: string, scanType: ScanType = 'full') {
+  if (!isValidPrivateNmapTarget(target)) {
+    return { data: null, error: 'Invalid target: must be private IPv4 or /24../32 CIDR' };
+  }
+  if (!VALID_SCAN_TYPES.includes(scanType)) {
+    return { data: null, error: 'Invalid scan type' };
+  }
   return nmapRequest<{ scan_id: string; target: string; status: string }>(
     '/scan',
     {
@@ -148,7 +169,10 @@ export async function startScan(target: string, scanType: ScanType = 'full') {
  * Get the status and results of a scan.
  */
 export async function getScanResult(scanId: string) {
-  return nmapRequest<NmapScanStatus>(`/scan/${scanId}`);
+  if (!isValidIdentifier(scanId)) {
+    return { data: null, error: 'Invalid scan ID format' };
+  }
+  return nmapRequest<NmapScanStatus>(`/scan/${encodeURIComponent(scanId)}`);
 }
 
 /**
@@ -162,8 +186,11 @@ export async function listScans() {
  * Cancel a running scan.
  */
 export async function cancelScan(scanId: string) {
+  if (!isValidIdentifier(scanId)) {
+    return { data: null, error: 'Invalid scan ID format' };
+  }
   return nmapRequest<{ status: string; scan_id: string }>(
-    `/scan/${scanId}/cancel`,
+    `/scan/${encodeURIComponent(scanId)}/cancel`,
     { method: 'POST' }
   );
 }
@@ -173,21 +200,27 @@ export async function cancelScan(scanId: string) {
  * Returns OS, ports, and services immediately.
  */
 export async function quickScan(ip: string) {
-  return nmapRequest<NmapHostResult>(`/quick/${ip}`, { timeout: 45000 });
+  if (!isValidPrivateIPv4(ip)) {
+    return { data: null, error: 'Invalid IPv4 target' };
+  }
+  return nmapRequest<NmapHostResult>(`/quick/${encodeURIComponent(ip)}`, { timeout: 45000 });
 }
 
 /**
  * Discover all live hosts in a subnet via ping sweep.
  */
 export async function discoverSubnet(subnet: string) {
-  // URL-encode the CIDR slash
+  if (!isValidPrivateCidr(subnet)) {
+    return { data: null, error: 'Invalid private subnet CIDR (expected /24../32)' };
+  }
+  // URL-encode the CIDR slash after strict validation
   const safeSubnet = subnet.replace('/', '_');
   return nmapRequest<{
     subnet: string;
     host_count: number;
     hosts: { ip: string; hostname: string | null; state: string; mac_address: string | null; vendor: string | null }[];
     command: string;
-  }>(`/discover/${safeSubnet}`, { timeout: 120000 });
+  }>(`/discover/${encodeURIComponent(safeSubnet)}`, { timeout: 120000 });
 }
 
 // ─── Health Check ───────────────────────────────────────────

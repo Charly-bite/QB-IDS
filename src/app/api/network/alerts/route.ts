@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { isValidSubnetPrefix } from '@/lib/network-validation';
 import {
   initDatabase,
   getActiveAlerts,
@@ -105,12 +106,31 @@ export async function POST(request: Request) {
       }
       
       case 'start-scanner': {
-        const intervalMs = body.intervalMinutes 
-          ? body.intervalMinutes * 60 * 1000 
-          : undefined;
+        if (body.subnet !== undefined && !isValidSubnetPrefix(body.subnet)) {
+          return NextResponse.json(
+            { error: 'Invalid subnet format. Expected e.g. 192.168.2' },
+            { status: 400 }
+          );
+        }
+        if (
+          body.intervalMinutes !== undefined &&
+          (typeof body.intervalMinutes !== 'number' ||
+            !Number.isFinite(body.intervalMinutes) ||
+            body.intervalMinutes < 1 ||
+            body.intervalMinutes > 1440)
+        ) {
+          return NextResponse.json(
+            { error: 'Invalid intervalMinutes. Must be between 1 and 1440' },
+            { status: 400 }
+          );
+        }
+        const intervalMs =
+          body.intervalMinutes !== undefined
+            ? Math.round(body.intervalMinutes * 60 * 1000)
+            : undefined;
         startAutoScanner(intervalMs, body.subnet);
-        return NextResponse.json({ 
-          success: true, 
+        return NextResponse.json({
+          success: true,
           status: getAutoScannerStatus(),
         });
       }

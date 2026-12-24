@@ -3,10 +3,11 @@
  * Uses `wmic /node:<ip>` to extract OS, CPU, RAM, Disk, NIC, and system info.
  */
 
-import { exec } from 'child_process';
+import { execFile } from 'child_process';
 import { promisify } from 'util';
+import { isValidIPv4 } from '@/lib/network-validation';
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 export interface WMIProfile {
   ip: string;
@@ -80,10 +81,11 @@ function parseWMICCSV(output: string): Record<string, string>[] {
 /**
  * Run a single WMIC query against a remote host.
  */
-async function wmicQuery(ip: string, wmicClass: string, fields: string): Promise<Record<string, string>[]> {
+async function wmicQuery(ip: string, wmicArgs: string[], fields: string): Promise<Record<string, string>[]> {
+  if (!isValidIPv4(ip)) return [];
   try {
-    const cmd = `wmic /node:${ip} ${wmicClass} get ${fields} /format:csv`;
-    const { stdout } = await execAsync(cmd, { timeout: 15000 });
+    const args = [`/node:${ip}`, ...wmicArgs, 'get', fields, '/format:csv'];
+    const { stdout } = await execFileAsync('wmic', args, { timeout: 15000, windowsHide: true });
     return parseWMICCSV(stdout);
   } catch {
     return [];
@@ -106,15 +108,20 @@ export async function queryWMI(ip: string): Promise<WMIProfile> {
     bios: null,
   };
 
+  if (!isValidIPv4(ip)) {
+    profile.error = 'Invalid IPv4 address';
+    return profile;
+  }
+
   try {
     // Run all queries in parallel for speed
     const [osRows, cpuRows, sysRows, diskRows, nicRows, biosRows] = await Promise.all([
-      wmicQuery(ip, 'os', 'caption,version,osarchitecture,totalvisiblememorysize,freephysicalmemory'),
-      wmicQuery(ip, 'cpu', 'name,numberofcores,numberoflogicalprocessors'),
-      wmicQuery(ip, 'computersystem', 'manufacturer,model,domain,username,systemtype'),
-      wmicQuery(ip, 'logicaldisk', 'name,filesystem,size,freespace'),
-      wmicQuery(ip, 'nic where (netenabled=true)', 'name,macaddress,speed'),
-      wmicQuery(ip, 'bios', 'manufacturer,smbiosbiosversion,serialnumber'),
+      wmicQuery(ip, ['os'], 'caption,version,osarchitecture,totalvisiblememorysize,freephysicalmemory'),
+      wmicQuery(ip, ['cpu'], 'name,numberofcores,numberoflogicalprocessors'),
+      wmicQuery(ip, ['computersystem'], 'manufacturer,model,domain,username,systemtype'),
+      wmicQuery(ip, ['logicaldisk'], 'name,filesystem,size,freespace'),
+      wmicQuery(ip, ['nic', 'where', '(netenabled=true)'], 'name,macaddress,speed'),
+      wmicQuery(ip, ['bios'], 'manufacturer,smbiosbiosversion,serialnumber'),
     ]);
 
     // OS

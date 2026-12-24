@@ -49,7 +49,7 @@ describe('DHCP Leases API Route', () => {
 
   it('queries FortiGate monitor endpoint when FORTIGATE env variables are configured', async () => {
     process.env.FORTIGATE_API_URL = 'https://192.168.2.1/api/v2';
-    process.env.FORTIGATE_API_TOKEN = 'mock-token-1234';
+    process.env.FORTIGATE_API_TOKEN = 'test-token-mock-1234';
 
     // Mock successful FortiGate response
     mockFetch.mockResolvedValueOnce({
@@ -83,14 +83,18 @@ describe('DHCP Leases API Route', () => {
     expect(data.leases[0].expire).not.toBe('Never');
 
     expect(mockFetch).toHaveBeenCalledWith(
-      'https://192.168.2.1/api/v2/monitor/system/dhcp/select?access_token=mock-token-1234',
-      expect.any(Object)
+      'https://192.168.2.1/api/v2/monitor/system/dhcp/select',
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          Authorization: 'Bearer test-token-mock-1234',
+        }),
+      })
     );
   });
 
   it('returns 500 error when fetch call fails', async () => {
     process.env.FORTIGATE_API_URL = 'https://192.168.2.1/api/v2';
-    process.env.FORTIGATE_API_TOKEN = 'mock-token-1234';
+    process.env.FORTIGATE_API_TOKEN = 'test-token-mock-1234';
 
     mockFetch.mockRejectedValueOnce(new Error('Connection timed out'));
 

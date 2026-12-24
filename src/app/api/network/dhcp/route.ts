@@ -39,14 +39,28 @@ export async function GET() {
     });
   }
 
-  // Bypasses SSL certificate check for local/internal APIs
-  if (fgUrl.startsWith('https://192.168.') || fgUrl.startsWith('https://10.') || fgUrl.startsWith('https://172.')) {
-    process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+  let targetUrl: URL;
+  try {
+    const normalizedBase = fgUrl.endsWith('/') ? fgUrl.slice(0, -1) : fgUrl;
+    targetUrl = new URL(`${normalizedBase}/monitor/system/dhcp/select`);
+    if (targetUrl.protocol !== 'https:' && targetUrl.protocol !== 'http:') {
+      throw new Error('Invalid protocol');
+    }
+  } catch {
+    return NextResponse.json({
+      configured: true,
+      simulated: false,
+      leases: [],
+      error: 'Invalid FORTIGATE_API_URL configuration',
+    }, { status: 500 });
   }
 
   try {
-    const url = `${fgUrl}/monitor/system/dhcp/select?access_token=${fgToken}`;
-    const res = await fetch(url, {
+    // Authenticate via Bearer header rather than query string; keep Node TLS verification intact
+    const res = await fetch(targetUrl.toString(), {
+      headers: {
+        Authorization: `Bearer ${fgToken}`,
+      },
       signal: AbortSignal.timeout(10000),
     });
 

@@ -9,6 +9,19 @@
  *   LIBRENMS_API_TOKEN — API token from LibreNMS UI
  */
 
+import {
+  isValidIdentifier,
+  isValidPositiveIntId,
+  isValidSafeDeviceKey,
+} from '@/lib/network-validation';
+
+const GRAPH_RANGE_REGEX = /^-?[a-zA-Z0-9_]{1,24}$/;
+
+function clampInt(value: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.trunc(value)));
+}
+
 // Read env vars dynamically to avoid stale values cached at module-load time
 function getApiUrl(): string {
   return process.env.LIBRENMS_API_URL || 'http://192.168.2.134:8000/api/v0';
@@ -138,11 +151,18 @@ export async function getDevices() {
 
 /** Get a single device by ID or hostname */
 export async function getDevice(hostnameOrId: string | number) {
-  return librenmsRequest<{ devices: LibreNMSDevice[] }>(`/devices/${hostnameOrId}`);
+  const key = String(hostnameOrId);
+  if (!isValidSafeDeviceKey(key)) {
+    return { data: null, error: 'Invalid device identifier' };
+  }
+  return librenmsRequest<{ devices: LibreNMSDevice[] }>(`/devices/${encodeURIComponent(key)}`);
 }
 
 /** Delete a device from LibreNMS by ID */
 export async function deleteDevice(deviceId: number) {
+  if (!isValidPositiveIntId(deviceId)) {
+    return { data: null, error: 'Invalid device ID' };
+  }
   return librenmsRequest<{ status: string; message: string }>(`/devices/${deviceId}`, { method: 'DELETE' });
 }
 
@@ -158,11 +178,17 @@ export async function getAllAlerts() {
 
 /** Get ports for a device */
 export async function getDevicePorts(deviceId: number) {
+  if (!isValidPositiveIntId(deviceId)) {
+    return { data: null, error: 'Invalid device ID' };
+  }
   return librenmsRequest<{ ports: LibreNMSPort[] }>(`/devices/${deviceId}/ports`);
 }
 
 /** Get device graphs list */
 export async function getDeviceGraphs(deviceId: number) {
+  if (!isValidPositiveIntId(deviceId)) {
+    return { data: null, error: 'Invalid device ID' };
+  }
   return librenmsRequest<{ graphs: { desc: string; graph: string }[] }>(
     `/devices/${deviceId}/graphs`
   );
@@ -170,6 +196,9 @@ export async function getDeviceGraphs(deviceId: number) {
 
 /** Get device availability (uptime %) */
 export async function getDeviceAvailability(deviceId: number) {
+  if (!isValidPositiveIntId(deviceId)) {
+    return { data: null, error: 'Invalid device ID' };
+  }
   return librenmsRequest<{ availability: { duration: number; availability_perc: number }[] }>(
     `/devices/${deviceId}/availability`
   );
@@ -184,6 +213,9 @@ export async function getSystemInfo() {
 
 /** Get device health sensor categories */
 export async function getDeviceHealthCategories(deviceId: number) {
+  if (!isValidPositiveIntId(deviceId)) {
+    return { data: null, error: 'Invalid device ID' };
+  }
   return librenmsRequest<{ graphs: { desc: string; name: string }[]; count: number }>(
     `/devices/${deviceId}/health`
   );
@@ -191,8 +223,14 @@ export async function getDeviceHealthCategories(deviceId: number) {
 
 /** Get device health sensors */
 export async function getDeviceHealth(deviceId: number, sensorType?: string) {
+  if (!isValidPositiveIntId(deviceId)) {
+    return { data: null, error: 'Invalid device ID' };
+  }
+  if (sensorType !== undefined && !isValidIdentifier(sensorType)) {
+    return { data: null, error: 'Invalid sensor type' };
+  }
   const endpoint = sensorType
-    ? `/devices/${deviceId}/health/${sensorType}`
+    ? `/devices/${deviceId}/health/${encodeURIComponent(sensorType)}`
     : `/devices/${deviceId}/health`;
   return librenmsRequest(endpoint);
 }
@@ -205,13 +243,30 @@ export async function getDeviceGraphImage(
   width: number = 500,
   height: number = 150
 ): Promise<{ data: Buffer | null; error: string | null; contentType: string }> {
+  if (!isValidPositiveIntId(deviceId)) {
+    return { data: null, error: 'Invalid device ID', contentType: '' };
+  }
+  if (!isValidIdentifier(type)) {
+    return { data: null, error: 'Invalid graph type', contentType: '' };
+  }
+  if (!GRAPH_RANGE_REGEX.test(from)) {
+    return { data: null, error: 'Invalid time range', contentType: '' };
+  }
+  const safeWidth = clampInt(width, 50, 2000, 500);
+  const safeHeight = clampInt(height, 50, 1000, 150);
+
   const apiToken = getApiToken();
   const apiUrl = getApiUrl();
   if (!apiToken) {
     return { data: null, error: 'LIBRENMS_API_TOKEN not configured — add it to .env.local', contentType: '' };
   }
   try {
-    const url = `${apiUrl}/devices/${deviceId}/${type}.png?from=${from}&width=${width}&height=${height}`;
+    const query = new URLSearchParams({
+      from,
+      width: String(safeWidth),
+      height: String(safeHeight),
+    });
+    const url = `${apiUrl}/devices/${deviceId}/${encodeURIComponent(type)}.png?${query.toString()}`;
     const res = await fetch(url, {
       headers: { 'X-Auth-Token': apiToken },
       signal: AbortSignal.timeout(15000),
@@ -285,6 +340,9 @@ export interface LibreNMSStorage {
 
 /** Get CPU processor usage for a device */
 export async function getDeviceProcessors(deviceId: number) {
+  if (!isValidPositiveIntId(deviceId)) {
+    return { data: null, error: 'Invalid device ID' };
+  }
   return librenmsRequest<{ processors: LibreNMSProcessor[] }>(
     `/devices/${deviceId}/processors`
   );
@@ -292,6 +350,9 @@ export async function getDeviceProcessors(deviceId: number) {
 
 /** Get memory pools for a device */
 export async function getDeviceMemory(deviceId: number) {
+  if (!isValidPositiveIntId(deviceId)) {
+    return { data: null, error: 'Invalid device ID' };
+  }
   return librenmsRequest<{ mempools: LibreNMSMempool[] }>(
     `/devices/${deviceId}/mempools`
   );
@@ -299,6 +360,9 @@ export async function getDeviceMemory(deviceId: number) {
 
 /** Get disk/storage partitions for a device */
 export async function getDeviceStorage(deviceId: number) {
+  if (!isValidPositiveIntId(deviceId)) {
+    return { data: null, error: 'Invalid device ID' };
+  }
   return librenmsRequest<{ storage: LibreNMSStorage[] }>(
     `/devices/${deviceId}/storage`
   );
@@ -306,6 +370,9 @@ export async function getDeviceStorage(deviceId: number) {
 
 /** Get all IP addresses on a device */
 export async function getDeviceIpAddresses(deviceId: number) {
+  if (!isValidPositiveIntId(deviceId)) {
+    return { data: null, error: 'Invalid device ID' };
+  }
   return librenmsRequest<{ addresses: { ipv4_address: string; ipv4_network_id: string; port_id: number }[] }>(
     `/devices/${deviceId}/ip`
   );
@@ -313,6 +380,9 @@ export async function getDeviceIpAddresses(deviceId: number) {
 
 /** Get port traffic stats (enriched with rate data) */
 export async function getDevicePortsTraffic(deviceId: number) {
+  if (!isValidPositiveIntId(deviceId)) {
+    return { data: null, error: 'Invalid device ID' };
+  }
   return librenmsRequest<{ ports: LibreNMSPort[] }>(
     `/devices/${deviceId}/ports?columns=ifName,ifAlias,ifOperStatus,ifAdminStatus,ifSpeed,ifInOctets_rate,ifOutOctets_rate`
   );

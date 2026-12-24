@@ -4,10 +4,11 @@
  */
 
 import { NextResponse } from 'next/server';
-import { exec } from 'child_process';
+import { execFile } from 'child_process';
 import { promisify } from 'util';
+import { isValidIPv4, isValidShutdownMessage } from '@/lib/network-validation';
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 export async function POST(request: Request) {
   try {
@@ -16,26 +17,38 @@ export async function POST(request: Request) {
     if (!ip || typeof ip !== 'string') {
       return NextResponse.json({ error: 'IP address is required' }, { status: 400 });
     }
+    if (!isValidIPv4(ip)) {
+      return NextResponse.json({ error: 'Invalid IPv4 address' }, { status: 400 });
+    }
 
     // Validate action
     const validActions = ['shutdown', 'restart', 'abort'];
-    if (!validActions.includes(action)) {
+    if (typeof action !== 'string' || !validActions.includes(action)) {
       return NextResponse.json({ error: `Invalid action. Must be: ${validActions.join(', ')}` }, { status: 400 });
     }
 
-    let cmd: string;
+    let args: string[];
     if (action === 'abort') {
-      cmd = `shutdown /m \\\\${ip} /a`;
+      args = ['/m', `\\\\${ip}`, '/a'];
     } else {
+      if (typeof delay !== 'number' || !Number.isInteger(delay) || delay < 0 || delay > 3600) {
+        return NextResponse.json(
+          { error: 'Invalid delay. Must be an integer between 0 and 3600 seconds' },
+          { status: 400 }
+        );
+      }
+      if (message !== undefined && !isValidShutdownMessage(message)) {
+        return NextResponse.json({ error: 'Invalid shutdown message' }, { status: 400 });
+      }
       const flag = action === 'restart' ? '/r' : '/s';
       const comment = message || `Remote ${action} from Panel Control`;
-      cmd = `shutdown /m \\\\${ip} ${flag} /t ${delay} /c "${comment}"`;
+      args = ['/m', `\\\\${ip}`, flag, '/t', String(delay), '/c', comment];
     }
 
-    console.log(`[Shutdown] Executing: ${cmd}`);
+    console.log(`[Shutdown] Executing: shutdown ${args.join(' ')}`);
 
     try {
-      await execAsync(cmd, { timeout: 10000 });
+      await execFileAsync('shutdown', args, { timeout: 10000, windowsHide: true });
       console.log(`[Shutdown] ${action} command sent to ${ip}`);
       return NextResponse.json({
         success: true,

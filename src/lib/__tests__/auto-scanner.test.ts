@@ -1,12 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-const { execMock } = vi.hoisted(() => ({
-  execMock: vi.fn(),
+const { execFileMock } = vi.hoisted(() => ({
+  execFileMock: vi.fn(),
 }));
 
 vi.mock('child_process', () => ({
-  exec: execMock,
-  default: { exec: execMock },
+  execFile: execFileMock,
+  default: { execFile: execFileMock },
 }));
 
 vi.mock('@/lib/db', () => ({
@@ -33,16 +33,26 @@ const mockCreateAlert = vi.mocked(createAlert);
 const mockDiff = vi.mocked(diffScanResults);
 const mockGenAlerts = vi.mocked(generateAlerts);
 
-function mockExecResponse(handler: (cmd: string) => { err?: Error | null; stdout?: string; stderr?: string }) {
-  execMock.mockImplementation((cmd: string, _opts: unknown, cb?: (err: Error | null, res: { stdout: string; stderr: string }) => void) => {
-    const callback = typeof _opts === 'function' ? _opts : cb;
-    const out = handler(cmd);
-    if (out.err) {
-      callback?.(out.err, { stdout: '', stderr: '' });
-    } else {
-      callback?.(null, { stdout: out.stdout ?? '', stderr: out.stderr ?? '' });
-    }
-  });
+function mockPingResponse(
+  handler: (ip: string) => { err?: Error | null; stdout?: string; stderr?: string },
+) {
+  execFileMock.mockImplementation(
+    (
+      _file: string,
+      args: string[],
+      _opts: unknown,
+      cb?: (err: Error | null, res: { stdout: string; stderr: string }) => void,
+    ) => {
+      const callback = typeof _opts === 'function' ? _opts : cb;
+      const ip = Array.isArray(args) ? args[args.length - 1] : '';
+      const out = handler(ip);
+      if (out.err) {
+        callback?.(out.err, { stdout: '', stderr: '' });
+      } else {
+        callback?.(null, { stdout: out.stdout ?? '', stderr: out.stderr ?? '' });
+      }
+    },
+  );
 }
 
 describe('auto-scanner', () => {
@@ -68,15 +78,21 @@ describe('auto-scanner', () => {
     vi.useRealTimers();
   });
 
-  it('runs a manual sweep, parses English/Spanish ping responses, and counts created alerts', async () => {
-    mockExecResponse((cmd) => {
-      if (cmd.endsWith('.1')) {
-        return { stdout: 'Pinging gw.local [192.168.2.1] with 32 bytes:\nReply from 192.168.2.1: time=4ms TTL=64' };
+  it('throws on invalid subnet or interval without invoking execFile', () => {
+    expect(() => startAutoScanner(undefined, '192.168.2 & calc')).toThrow('Invalid subnet format');
+    expect(() => startAutoScanner(1000, '192.168.2')).toThrow('Invalid intervalMs');
+    expect(execFileMock).not.toHaveBeenCalled();
+  });
+
+  it('runs a manual sweep using execFile, parses English/Spanish pings, and counts alerts', async () => {
+    mockPingResponse((ip) => {
+      if (ip.endsWith('.1')) {
+        return { stdout: `Pinging gw.local [${ip}] with 32 bytes:\nReply from ${ip}: time=4ms TTL=64` };
       }
-      if (cmd.endsWith('.2')) {
-        return { stdout: 'Haciendo ping a srv-es [192.168.2.2]\nRespuesta desde 192.168.2.2: tiempo<1ms TTL=128' };
+      if (ip.endsWith('.2')) {
+        return { stdout: `Haciendo ping a srv-es [${ip}]\nRespuesta desde ${ip}: tiempo<1ms TTL=128` };
       }
-      if (cmd.endsWith('.3')) {
+      if (ip.endsWith('.3')) {
         return { stdout: 'Request timed out. (100% loss)' };
       }
       return { err: new Error('ping failed') };
@@ -84,6 +100,12 @@ describe('auto-scanner', () => {
 
     const res = await runManualSweep();
     expect(res).toEqual({ hostsFound: 2, newAlerts: 1 });
+    expect(execFileMock).toHaveBeenCalledWith(
+      'ping',
+      ['-a', '-n', '1', '-w', '1200', '192.168.2.1'],
+      expect.objectContaining({ timeout: 6000, windowsHide: true }),
+      expect.any(Function),
+    );
 
     const status = getAutoScannerStatus();
     expect(status.running).toBe(false);
@@ -100,7 +122,7 @@ describe('auto-scanner', () => {
   it('prevents concurrent manual sweeps while one is running', async () => {
     let releaseDb!: () => void;
     mockInitDb.mockImplementationOnce(() => new Promise<void>((resolve) => { releaseDb = resolve; }) as never);
-    mockExecResponse(() => ({ err: new Error('offline') }));
+    mockPingResponse(() => ({ err: new Error('offline') }));
     mockGenAlerts.mockReturnValue([]);
 
     const first = runManualSweep();
@@ -116,7 +138,7 @@ describe('auto-scanner', () => {
 
   it('starts, restarts, runs scheduled ticks, skips overlapping ticks, and stops cleanly', async () => {
     vi.useFakeTimers();
-    mockExecResponse(() => ({ err: new Error('offline') }));
+    mockPingResponse(() => ({ err: new Error('offline') }));
     mockGenAlerts.mockReturnValue([]);
 
     startAutoScanner(60000, '10.10.0');

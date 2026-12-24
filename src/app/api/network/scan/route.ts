@@ -14,8 +14,10 @@ import { grabBannersBatch } from '@/lib/banner-grab';
 import { probeSSLBatch } from '@/lib/ssl-probe';
 import { discoverSSDP, groupSSDPByHost } from '@/lib/ssdp-discovery';
 import { discoverMDNS, groupMDNSByHost } from '@/lib/mdns-discovery';
+import { isValidIPv4, isValidPrivateSubnetPrefix } from '@/lib/network-validation';
 
 const execAsync = promisify(exec);
+let scanInProgress = false;
 
 // Ping host with -a flag to resolve hostname + capture TTL
 async function pingHost(ip: string): Promise<{
@@ -25,6 +27,9 @@ async function pingHost(ip: string): Promise<{
   hostname: string | null;
   ttl: number | null;
 }> {
+  if (!isValidIPv4(ip)) {
+    return { ip, status: 'Offline', latency: 0, hostname: null, ttl: null };
+  }
   try {
     const { stdout, stderr } = await execAsync(`ping -a -n 1 -w 1500 ${ip}`, { timeout: 8000 });
     const output = stdout + (stderr || '');
@@ -58,6 +63,7 @@ async function pingHost(ip: string): Promise<{
 
 // DNS reverse lookup via nslookup (fallback for ping -a)
 async function dnsReverseLookup(ip: string): Promise<string | null> {
+  if (!isValidIPv4(ip)) return null;
   try {
     const { stdout } = await execAsync(`nslookup ${ip}`, { timeout: 5000 });
     // Look for "Name: xxx" or "Nombre: xxx" in the output
@@ -86,15 +92,23 @@ async function getArpTable(): Promise<Record<string, string>> {
 }
 
 export async function POST(request: Request) {
+  if (scanInProgress) {
+    return NextResponse.json(
+      { error: 'A network scan is already in progress' },
+      { status: 409 }
+    );
+  }
+
   try {
     const { searchParams } = new URL(request.url);
     const subnet = searchParams.get('subnet');
     const deep = searchParams.get('deep') !== 'false'; // Deep scan by default
 
-    if (!subnet || !subnet.match(/^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$/)) {
+    if (!isValidPrivateSubnetPrefix(subnet)) {
       return NextResponse.json({ error: 'Invalid subnet. Expected e.g. 192.168.2' }, { status: 400 });
     }
 
+    scanInProgress = true;
     setScanProgress({ phase: 'Initializing', percent: 0, detail: '', running: true });
 
     // Ensure DB is ready
@@ -505,5 +519,7 @@ export async function POST(request: Request) {
     const msg = error instanceof Error ? error.message : 'Unknown error';
     console.error('[API /network/scan] Error:', msg);
     return NextResponse.json({ error: msg }, { status: 500 });
+  } finally {
+    scanInProgress = false;
   }
 }

@@ -1,25 +1,25 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-const { execMock } = vi.hoisted(() => {
-  const execMock = vi.fn((_cmd: string, _opts: unknown, _cb?: Function) => {
-    const cb = typeof _opts === 'function' ? _opts : _cb;
-    if (cb) (cb as Function)(null, { stdout: '', stderr: '' });
+const { execFileMock } = vi.hoisted(() => {
+  const execFileMock = vi.fn((...args: unknown[]) => {
+    const cb = args[args.length - 1] as Function;
+    if (typeof cb === 'function') cb(null, { stdout: '', stderr: '' });
   });
-  return { execMock };
+  return { execFileMock };
 });
 
 vi.mock('child_process', () => ({
-  default: { exec: execMock },
-  exec: execMock,
+  default: { execFile: execFileMock },
+  execFile: execFileMock,
 }));
 
 describe('wmi-probe', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.resetModules();
-    execMock.mockImplementation((_cmd: string, _opts: unknown, _cb?: Function) => {
-      const cb = typeof _opts === 'function' ? _opts : _cb;
-      if (cb) (cb as Function)(null, { stdout: '', stderr: '' });
+    execFileMock.mockImplementation((...args: unknown[]) => {
+      const cb = args[args.length - 1] as Function;
+      if (typeof cb === 'function') cb(null, { stdout: '', stderr: '' });
     });
   });
 
@@ -35,9 +35,9 @@ describe('wmi-probe', () => {
       ];
 
       let callCount = 0;
-      execMock.mockImplementation((_cmd: string, _opts: unknown, _cb?: Function) => {
-        const cb = typeof _opts === 'function' ? _opts : _cb;
-        (cb as Function)(null, { stdout: csvOutputs[callCount++] || '', stderr: '' });
+      execFileMock.mockImplementation((...args: unknown[]) => {
+        const cb = args[args.length - 1] as Function;
+        if (typeof cb === 'function') cb(null, { stdout: csvOutputs[callCount++] || '', stderr: '' });
       });
 
       const { queryWMI } = await import('../wmi-probe');
@@ -53,6 +53,20 @@ describe('wmi-probe', () => {
       expect(result.disks).toHaveLength(1);
       expect(result.nics).toHaveLength(1);
       expect(result.bios?.manufacturer).toBe('Dell Inc.');
+      expect(execFileMock).toHaveBeenCalledWith(
+        'wmic',
+        ['/node:192.168.2.10', 'nic', 'where', '(netenabled=true)', 'get', 'name,macaddress,speed', '/format:csv'],
+        expect.objectContaining({ timeout: 15000, windowsHide: true }),
+        expect.any(Function)
+      );
+    });
+
+    it('rejects invalid IPv4 without calling execFile', async () => {
+      const { queryWMI } = await import('../wmi-probe');
+      const result = await queryWMI('192.168.2.1 & calc');
+      expect(result.accessible).toBe(false);
+      expect(result.error).toBe('Invalid IPv4 address');
+      expect(execFileMock).not.toHaveBeenCalled();
     });
 
     it('returns error when no data returned', async () => {
@@ -64,9 +78,9 @@ describe('wmi-probe', () => {
 
     it('handles access denied error (caught by wmicQuery, returns no data)', async () => {
       // wmicQuery catches exec errors and returns [] — so queryWMI sees empty rows
-      execMock.mockImplementation((_cmd: string, _opts: unknown, _cb?: Function) => {
-        const cb = typeof _opts === 'function' ? _opts : _cb;
-        (cb as Function)(new Error('Acceso denegado'), { stdout: '', stderr: '' });
+      execFileMock.mockImplementation((...args: unknown[]) => {
+        const cb = args[args.length - 1] as Function;
+        if (typeof cb === 'function') cb(new Error('Acceso denegado'), { stdout: '', stderr: '' });
       });
 
       const { queryWMI } = await import('../wmi-probe');
@@ -76,9 +90,9 @@ describe('wmi-probe', () => {
     });
 
     it('handles RPC error (caught by wmicQuery, returns no data)', async () => {
-      execMock.mockImplementation((_cmd: string, _opts: unknown, _cb?: Function) => {
-        const cb = typeof _opts === 'function' ? _opts : _cb;
-        (cb as Function)(new Error('RPC server is unavailable'), { stdout: '', stderr: '' });
+      execFileMock.mockImplementation((...args: unknown[]) => {
+        const cb = args[args.length - 1] as Function;
+        if (typeof cb === 'function') cb(new Error('RPC server is unavailable'), { stdout: '', stderr: '' });
       });
 
       const { queryWMI } = await import('../wmi-probe');
@@ -87,9 +101,9 @@ describe('wmi-probe', () => {
     });
 
     it('handles unknown error (caught by wmicQuery, returns no data)', async () => {
-      execMock.mockImplementation((_cmd: string, _opts: unknown, _cb?: Function) => {
-        const cb = typeof _opts === 'function' ? _opts : _cb;
-        (cb as Function)(new Error('Something went wrong'), { stdout: '', stderr: '' });
+      execFileMock.mockImplementation((...args: unknown[]) => {
+        const cb = args[args.length - 1] as Function;
+        if (typeof cb === 'function') cb(new Error('Something went wrong'), { stdout: '', stderr: '' });
       });
 
       const { queryWMI } = await import('../wmi-probe');

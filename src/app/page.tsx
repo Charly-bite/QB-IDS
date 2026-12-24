@@ -622,6 +622,25 @@ export default function Dashboard() {
                 </div>
               )}
             </div>
+            <button
+              type="button"
+              onClick={async () => {
+                await fetch('/api/auth/logout', { method: 'POST' }).catch(() => undefined);
+                window.location.assign('/login');
+              }}
+              style={{
+                padding: '6px 12px',
+                borderRadius: '8px',
+                border: '1px solid #475569',
+                background: 'rgba(30, 41, 59, 0.7)',
+                color: '#e2e8f0',
+                fontSize: '12px',
+                fontWeight: 500,
+                cursor: 'pointer',
+              }}
+            >
+              Logout
+            </button>
           </div>
         </header>
 

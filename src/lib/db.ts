@@ -1,34 +1,51 @@
 import sql from 'mssql';
 
-const config: sql.config = {
-  server: process.env.DB_SERVER || '192.168.2.187\\SQLEXPRESS',
-  database: process.env.DB_NAME || 'PanelControl',
-  authentication: {
-    type: 'ntlm',
-    options: {
-      domain: process.env.DB_DOMAIN || 'QB_WFS_BD_001',
-      userName: process.env.DB_USER || 'Administrador',
-      password: process.env.DB_PASSWORD || '',
+function buildDbConfig(): sql.config {
+  const server = (process.env.DB_SERVER || '').trim();
+  const database = (process.env.DB_NAME || 'PanelControl').trim();
+  const domain = (process.env.DB_DOMAIN || '').trim();
+  const userName = (process.env.DB_USER || '').trim();
+  const password = process.env.DB_PASSWORD || '';
+
+  if (!server || !domain || !userName || !password) {
+    throw new Error('Database credentials not configured: DB_SERVER, DB_DOMAIN, DB_USER, and DB_PASSWORD are required');
+  }
+
+  const parsedInstance = server.includes('\\') ? server.split('\\')[1] : '';
+  const instanceName = (process.env.DB_INSTANCE || parsedInstance).trim() || undefined;
+  const encrypt = (process.env.DB_ENCRYPT || 'true').trim().toLowerCase() !== 'false';
+  const trustServerCertificate = (process.env.DB_TRUST_SERVER_CERTIFICATE || 'false').trim().toLowerCase() === 'true';
+
+  return {
+    server,
+    database,
+    authentication: {
+      type: 'ntlm',
+      options: {
+        domain,
+        userName,
+        password,
+      },
     },
-  },
-  options: {
-    encrypt: false,
-    trustServerCertificate: true,
-    instanceName: 'SQLEXPRESS',
-  },
-  port: undefined, // Let SQL Browser resolve the port for the named instance
-  pool: {
-    max: 5,
-    min: 1,
-    idleTimeoutMillis: 30000,
-  },
-};
+    options: {
+      encrypt,
+      trustServerCertificate,
+      ...(instanceName ? { instanceName } : {}),
+    },
+    port: undefined, // Let SQL Browser resolve the port for the named instance
+    pool: {
+      max: 5,
+      min: 1,
+      idleTimeoutMillis: 30000,
+    },
+  };
+}
 
 let pool: sql.ConnectionPool | null = null;
 
 export async function getPool(): Promise<sql.ConnectionPool> {
   if (pool && pool.connected) return pool;
-  pool = await sql.connect(config);
+  pool = await sql.connect(buildDbConfig());
   return pool;
 }
 
@@ -404,9 +421,10 @@ export async function getActiveAlerts(): Promise<unknown[]> {
 
 // Get alert history (all alerts, acknowledged or not)
 export async function getAlertHistory(limit: number = 100): Promise<unknown[]> {
+  const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.min(500, Math.trunc(limit))) : 100;
   const p = await getPool();
   const result = await p.request()
-    .input('limit', sql.Int, limit)
+    .input('limit', sql.Int, safeLimit)
     .query(`
       SELECT TOP (@limit) * FROM NetworkAlerts 
       ORDER BY created_at DESC

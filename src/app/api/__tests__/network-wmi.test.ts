@@ -32,7 +32,17 @@ describe('POST /api/network/wmi', () => {
   it('returns 400 when IP is not a string', async () => {
     const response = await POST(makeRequest({ ip: 123 }));
     expect(response.status).toBe(400);
+    expect(mockQueryWMI).not.toHaveBeenCalled();
   });
+
+  it.each(['192.168.2.1 & whoami', '999.1.1.1', '192.168.2.1 /format:xsl'])(
+    'returns 400 and skips queryWMI for invalid IPv4: %s',
+    async (badIp) => {
+      const response = await POST(makeRequest({ ip: badIp }));
+      expect(response.status).toBe(400);
+      expect(mockQueryWMI).not.toHaveBeenCalled();
+    }
+  );
 
   it('returns WMI profile successfully', async () => {
     const profile = {
